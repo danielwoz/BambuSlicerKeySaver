@@ -337,6 +337,10 @@ int main(int argc, char** argv) {
         LOG_I("envelopes: none (validation skipped)");
     }
 
+    // Synthetic peer commands need signing, not field encryption. Keep an
+    // explicit caller override, but make the account-free default usable.
+    setenv("BAMBU_SEND_FLAG", "1", 0);
+
     // ---- Start fake printer broker ----
     LOG_I("starting fake TLS MQTT broker on 127.0.0.1:8883");
     FakePrinterBroker fake_broker;
@@ -344,6 +348,32 @@ int main(int argc, char** argv) {
         LOG_E("failed to start fake printer broker on port 8883");
         return 4;
     }
+    // set_cert_file names the cloud bundle, but the plugin separately loads
+    // printer.cer from that directory for LAN TLS. Trust only this disposable
+    // loopback peer here; do not disable verification for vendor HTTPS.
+    const std::string printer_ca_path = cert_dir + "/printer.cer";
+    int printer_ca_fd = open(printer_ca_path.c_str(),
+        O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+    if (printer_ca_fd < 0) {
+        LOG_E("could not write synthetic printer trust file");
+        return 4;
+    }
+    size_t printer_ca_written = 0;
+    while (printer_ca_written < fake_broker.printer_cert_pem.size()) {
+        ssize_t n = write(printer_ca_fd,
+            fake_broker.printer_cert_pem.data() + printer_ca_written,
+            fake_broker.printer_cert_pem.size() - printer_ca_written);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        printer_ca_written += static_cast<size_t>(n);
+    }
+    close(printer_ca_fd);
+    if (printer_ca_written != fake_broker.printer_cert_pem.size()) {
+        unlink(printer_ca_path.c_str());
+        LOG_E("could not write synthetic printer trust file");
+        return 4;
+    }
+    LOG_I("synthetic printer trust file installed");
     g_connect_redirect_so_path = fake_broker.connect_redirect_so_path;
     g_watchdog_v2_so_path      = fake_broker.watchdog_v2_so_path;
     g_allow_ptrace_so_path     = fake_broker.allow_ptrace_so_path;
@@ -439,25 +469,13 @@ int main(int argc, char** argv) {
     }
 
     // ---- Wait for plugin to be loaded ----
-    LOG_I("waiting for libbambu_networking to map (max 90s)...");
-    pid_t target_pid = wait_for_libbambu(daemon_pid, args.plugin_path, 90);
+    int map_timeout_s = std::min(90, args.timeout_s);
+    LOG_I("waiting for libbambu_networking to map (max %ds)...", map_timeout_s);
+    pid_t target_pid = wait_for_libbambu(daemon_pid, args.plugin_path,
+                                         map_timeout_s);
     if (target_pid == 0) {
         LOG_E("libbambu_networking never mapped in daemon — bailing");
-        LOG_I("daemon log tail:");
-        {
-            FILE* f = fopen(daemon_log.c_str(), "r");
-            if (f) {
-                fseek(f, 0, SEEK_END);
-                long sz = ftell(f);
-                long off = std::max(0L, sz - 4096L);
-                fseek(f, off, SEEK_SET);
-                char buf[4097];
-                size_t n = fread(buf, 1, 4096, f);
-                buf[n] = 0;
-                fclose(f);
-                std::fprintf(stderr, "%s\n", buf);
-            }
-        }
+        LOG_I("daemon log tail suppressed");
         kill(daemon_pid, SIGKILL);
         waitpid(daemon_pid, nullptr, 0);
         return 5;
@@ -582,21 +600,7 @@ int main(int argc, char** argv) {
               cap.stream.size(), version_02_05_03_63::TOTAL_BYTES);
         if (cap.total_traps > 0)
             LOG_W("trap count = %d (expected multiples of 256)", cap.total_traps);
-        LOG_I("daemon log tail:");
-        {
-            FILE* f = fopen(daemon_log.c_str(), "r");
-            if (f) {
-                fseek(f, 0, SEEK_END);
-                long sz = ftell(f);
-                long off = std::max(0L, sz - 4096L);
-                fseek(f, off, SEEK_SET);
-                char buf[4097];
-                size_t n = fread(buf, 1, 4096, f);
-                buf[n] = 0;
-                fclose(f);
-                std::fprintf(stderr, "%s\n", buf);
-            }
-        }
+        LOG_I("daemon log tail suppressed");
         return 5;
     }
     LOG_I("byte stream complete (%zu bytes), traps=%d sign_cycles=%d",
@@ -620,13 +624,7 @@ int main(int argc, char** argv) {
     }
     if (!R.ok) {
         LOG_E("reconstruction failed (factor recovery produced no valid mode)");
-        std::string hex;
-        char buf[3];
-        for (size_t i = 0; i < std::min<size_t>(64, cap.stream.size()); ++i) {
-            snprintf(buf, 3, "%02x", cap.stream[i]);
-            hex += buf;
-        }
-        LOG_W("stream[0..63]: %s", hex.c_str());
+        LOG_W("captured key bytes suppressed");
         return 6;
     }
     LOG_I("factor recovery: k=%d mode=%s", R.k_found, R.mode.c_str());
@@ -644,11 +642,6 @@ int main(int argc, char** argv) {
         LOG_I("envelope validation: skipped");
     }
 
-    // ---- Print d to stdout ----
-    std::string d_hex = bn::to_hex_str(R.d, false);
-    std::printf("d=%s\n", d_hex.c_str());
-    std::fflush(stdout);
-
     // ---- Write output ----
     ensure_parent_dir(args.out_path);
     if (!write_pem_output(args.out_path, R, N_used)) {
@@ -662,6 +655,7 @@ int main(int argc, char** argv) {
         char cert_path[300];
         snprintf(cert_path, sizeof(cert_path), "%s/slicer_base64.cer", cert_dir.c_str());
         unlink(cert_path);
+        unlink(printer_ca_path.c_str());
         char dlog_path[300];
         snprintf(dlog_path, sizeof(dlog_path), "%s/daemon.log", cert_dir.c_str());
         unlink(dlog_path);

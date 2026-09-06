@@ -75,6 +75,33 @@ The key saver locates `slicer_base64.cer` automatically (it looks under
 `resources/cert/` relative to the binary, then in standard BambuStudio install
 locations); pass `--cert /path/to/slicer_base64.cer` to override.
 
+## Linux loopback regression checks
+
+Run `sh tests/run.sh` on Linux with a C++17 compiler, Python 3 and OpenSSL
+development headers. These checks load no vendor plugin and recover no key:
+they test TLS trust/identity rejection and the synthetic MQTT capability and
+`security.app_cert_install` exchange, including a QoS 1 request.
+
+The Linux harness connects only a fake LAN peer. It must therefore use
+`bambu_network_send_message_to_printer`, not the cloud send entry point, and
+request LAN certificate installation. `BAMBU_SEND_FLAG` selects signing/field
+encryption, not the transport; the account-free default requests signing.
+The temporary certificate directory includes `printer.cer` for the synthetic
+peer. The connect-redirect shim no longer disables OpenSSL verification for
+unrelated connections, including vendor HTTPS.
+
+The fake broker supports both the legacy certificate report and the modern
+application-certificate exchange. Recovered private-key bytes and exponent
+values are not printed by the Linux capture path. Keep the output PEM private;
+do not attach it, plugin logs, or extracted application material to an issue.
+
+`BBL_SOFT_BREAKPOINT=1` is an opt-in fallback for a Linux guest where hardware
+debug registers are unavailable. It requires real guest-kernel ptrace support
+(for example, full-system x86 QEMU, not just user-mode x86 emulation). It accepts
+only the known four-byte accumulator store, emulates that store, and restores
+the breakpoint on detach. The normal hardware-breakpoint path is unchanged.
+The tests also check rejection of unsupported store/load/register encodings.
+
 ## License
 
 Derived from BambuStudio, which is licensed under the GNU AGPL-3.0.

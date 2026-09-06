@@ -38,6 +38,7 @@ EMBED_HEADERS = daemon_embed.h connect_redirect_embed.h watchdog_defeat_embed.h 
                 rdtsc_fake_embed.h
 
 HEADERS = logging.h \
+          soft_breakpoint.h \
           version.h \
           bigint.h \
           envelope.h \
