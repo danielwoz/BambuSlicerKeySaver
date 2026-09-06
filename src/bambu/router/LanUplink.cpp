@@ -419,7 +419,7 @@ void LanUplink::add_device(LanUplinkConfig cfg) {
         }
 
         h->set_user_selected_machine(dev_id);
-        h->install_device_cert(dev_id, false);
+        h->install_device_cert(dev_id, true);
         std::fprintf(stderr,
             "[lan-uplink] add_device dev=%s armed enc_msg gate "
             "(set_user_selected_machine + install_device_cert)\n",
@@ -439,7 +439,7 @@ void LanUplink::add_device(LanUplinkConfig cfg) {
                     while (!impl->resign_stop.load()) {
 
                         h->set_user_selected_machine(d);
-                        h->install_device_cert(d, false);
+                        h->install_device_cert(d, true);
                         for (long slept = 0; slept < period &&
                              !impl->resign_stop.load(); slept += 50)
                             std::this_thread::sleep_for(

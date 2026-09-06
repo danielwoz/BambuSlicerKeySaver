@@ -331,6 +331,7 @@ struct BambuNetworkingPluginHandle::Impl {
     func_stop_subscribe        stop_subscribe        = nullptr;
     func_refresh_connection    refresh_connection    = nullptr;
     func_send_message_to_print send_message_to_print = nullptr;
+    func_send_message_to_print send_local_message = nullptr;
     func_set_on_message_fn     set_on_message_fn     = nullptr;
     func_set_on_server_conn_fn set_on_server_conn_fn = nullptr;
     func_set_cert_file         set_cert_file         = nullptr;
@@ -429,6 +430,7 @@ struct BambuNetworkingPluginHandle::Impl {
 
 
         send_message_to_print = lib.sym<func_send_message_to_print>("bambu_network_send_message");
+        send_local_message = lib.sym<func_send_message_to_print>("bambu_network_send_message_to_printer");
         set_on_message_fn     = lib.sym<func_set_on_message_fn>    ("bambu_network_set_on_message_fn");
         set_on_server_conn_fn = lib.sym<func_set_on_server_conn_fn>("bambu_network_set_on_server_connected_fn");
         set_cert_file         = lib.sym<func_set_cert_file>        ("bambu_network_set_cert_file");
@@ -964,13 +966,12 @@ int BambuNetworkingPluginHandle::disconnect_printer() {
 int BambuNetworkingPluginHandle::send_message_to_printer(const std::string& dev_id,
                                                         const std::string& json_payload,
                                                         int                qos) {
-    if (!m_impl->agent || !m_impl->send_message_to_print) return -1;
-    // The trailing "flag" arg selects the channel in some plugin builds
-    // (0=auto/LAN-first, non-zero may force cloud). Overridable for the
-    // enc_msg/get_app_cert capture experiment via BAMBU_SEND_FLAG.
+    if (!m_impl->agent || !m_impl->send_local_message) return -1;
+    // LAN and cloud have separate ABI entry points. Flags request signing (1)
+    // and field encryption (2); they do not select the transport.
     int flag = 0;
     if (const char* f = std::getenv("BAMBU_SEND_FLAG")) flag = std::atoi(f);
-    return m_impl->send_message_to_print(m_impl->agent, dev_id,
+    return m_impl->send_local_message(m_impl->agent, dev_id,
                                          json_payload, qos, flag);
 }
 

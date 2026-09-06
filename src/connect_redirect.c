@@ -5,14 +5,13 @@
 #include <string.h>
 #include <stdlib.h>
 #include <arpa/inet.h>
-#include <openssl/ssl.h>
 
 /*
  * Redirect connect() calls targeting 127.0.0.1:8883 to FAKE_PRINTER_PORT.
  * When FAKE_PRINTER_PORT is unset or equals 8883, the redirect is a no-op.
  *
- * Always overrides SSL_CTX_set_verify / SSL_set_verify to SSL_VERIFY_NONE
- * so the daemon accepts the fake broker's ephemeral self-signed certificate.
+ * TLS verification is deliberately untouched. The extractor's private
+ * printer.cer trusts its synthetic loopback peer, not arbitrary HTTPS hosts.
  */
 
 static int (*real_connect)(int, const struct sockaddr *, socklen_t);
@@ -37,18 +36,4 @@ int connect(int fd, const struct sockaddr *addr, socklen_t len)
         }
     }
     return real_connect(fd, addr, len);
-}
-
-void SSL_CTX_set_verify(SSL_CTX *ctx, int mode, SSL_verify_cb cb)
-{
-    typedef void (*fn_t)(SSL_CTX *, int, SSL_verify_cb);
-    fn_t real = (fn_t)dlsym(RTLD_NEXT, "SSL_CTX_set_verify");
-    if (real) real(ctx, SSL_VERIFY_NONE, NULL);
-}
-
-void SSL_set_verify(SSL *ssl, int mode, SSL_verify_cb cb)
-{
-    typedef void (*fn_t)(SSL *, int, SSL_verify_cb);
-    fn_t real = (fn_t)dlsym(RTLD_NEXT, "SSL_set_verify");
-    if (real) real(ssl, SSL_VERIFY_NONE, NULL);
 }

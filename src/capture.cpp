@@ -1,3 +1,4 @@
+#include "soft_breakpoint.h"
 #include "capture.h"
 #include "key_oracle.h"           // bbl_oracle:: oracles + scoring (pulls in conf_oracle.h)
 #define OPENSSL_SUPPRESS_DEPRECATED
@@ -93,6 +94,35 @@ static bool cont_with_sig(pid_t tid, int sig) {
     if (ptrace(PTRACE_CONT, tid, 0, (void*)(long)sig) < 0) {
         LOG_W("PTRACE_CONT tid=%d sig=%d: %s", tid, sig, strerror(errno));
         return false;
+    }
+    return true;
+}
+
+// Optional fallback for Linux guests without usable x86 debug registers.
+// This still requires a guest kernel implementing ptrace; user-mode emulation
+// alone is not sufficient.  A persistent INT3 breakpoint is
+// sufficient for this capture site because the intercepted instruction is
+// always `mov DWORD PTR [rsp+disp8], <32-bit register>`.  Emulating that one
+// instruction avoids the restore/single-step/re-arm race across plugin worker
+// threads.
+static bool poke_tracee_bytes(pid_t tid, uint64_t address,
+                              const void* source, size_t length) {
+    const auto* bytes = static_cast<const uint8_t*>(source);
+    while (length > 0) {
+        uint64_t word_address = address & ~(uint64_t(sizeof(long)) - 1);
+        size_t word_offset = size_t(address - word_address);
+        size_t chunk = std::min(length, sizeof(long) - word_offset);
+
+        errno = 0;
+        long word = ptrace(PTRACE_PEEKDATA, tid, (void*)word_address, 0);
+        if (errno != 0) return false;
+        std::memcpy(reinterpret_cast<uint8_t*>(&word) + word_offset, bytes, chunk);
+        if (ptrace(PTRACE_POKEDATA, tid, (void*)word_address, (void*)word) < 0)
+            return false;
+
+        address += chunk;
+        bytes += chunk;
+        length -= chunk;
     }
     return true;
 }
@@ -708,6 +738,9 @@ CaptureResult drive_capture_attach(pid_t target,
                                    const VersionProfile* ver) {
     CaptureResult R;
     std::vector<pid_t> seized;
+    bool soft_breakpoint_installed = false;
+    uint64_t soft_breakpoint_word_address = 0;
+    long soft_breakpoint_original_word = 0;
 
     auto cleanup_detach = [&]() {
         LOG_I("[attach] cleanup: detaching %zu tid(s)", seized.size());
@@ -721,6 +754,16 @@ CaptureResult drive_capture_attach(pid_t target,
                 if (r == t && WIFSTOPPED(st)) break;
                 if (r < 0) break;
                 usleep(2 * 1000);
+            }
+            if (soft_breakpoint_installed && WIFSTOPPED(st)) {
+                if (ptrace(PTRACE_POKETEXT, t,
+                           (void*)soft_breakpoint_word_address,
+                           (void*)soft_breakpoint_original_word) < 0) {
+                    LOG_W("[attach] failed to restore software breakpoint: %s",
+                          strerror(errno));
+                } else {
+                    soft_breakpoint_installed = false;
+                }
             }
             long off7 = DR_OFFSET + 7 * (long)sizeof(uint64_t);
             ptrace(PTRACE_POKEUSER, t, (void*)off7, 0);
@@ -900,6 +943,11 @@ CaptureResult drive_capture_attach(pid_t target,
     LOG_I("[attach] register: %s (low byte = captured dp/dq byte, conv=%d)",
           acc_reg_name, acc_conv);
 
+    bool use_soft_breakpoint = false;
+    if (const char* soft = std::getenv("BBL_SOFT_BREAKPOINT")) {
+        use_soft_breakpoint = std::strcmp(soft, "0") != 0;
+    }
+    uint8_t soft_instruction[4] = {};
     int n_armed = 0;
     for (pid_t t : seized) {
         if (ptrace(PTRACE_INTERRUPT, t, 0, 0) < 0) {
@@ -917,7 +965,34 @@ CaptureResult drive_capture_attach(pid_t target,
             LOG_W("[attach] tid=%d never stopped after INTERRUPT (status=0x%x)", t, st);
             continue;
         }
-        if (arm_dr_on_tid(t, acc_va)) {
+        if (use_soft_breakpoint) {
+            if (!soft_breakpoint_installed) {
+                if (!read_tracee_mem(t, acc_va, soft_instruction,
+                                     sizeof(soft_instruction)) ||
+                    !supported_accumulator_mov(soft_instruction, acc_reg_name)) {
+                    LOG_E("[attach] software-breakpoint site is not the expected mov");
+                } else {
+                    soft_breakpoint_word_address =
+                        acc_va & ~(uint64_t(sizeof(long)) - 1);
+                    errno = 0;
+                    soft_breakpoint_original_word = ptrace(
+                        PTRACE_PEEKTEXT, t,
+                        (void*)soft_breakpoint_word_address, 0);
+                    if (errno == 0) {
+                        long patched = soft_breakpoint_original_word;
+                        size_t offset = size_t(acc_va - soft_breakpoint_word_address);
+                        reinterpret_cast<uint8_t*>(&patched)[offset] = 0xcc;
+                        if (ptrace(PTRACE_POKETEXT, t,
+                                   (void*)soft_breakpoint_word_address,
+                                   (void*)patched) == 0) {
+                            soft_breakpoint_installed = true;
+                            LOG_I("[attach] persistent software breakpoint installed");
+                        }
+                    }
+                }
+            }
+            if (soft_breakpoint_installed) ++n_armed;
+        } else if (arm_dr_on_tid(t, acc_va)) {
             ++n_armed;
         } else {
             LOG_W("[attach] arm_dr_on_tid(%d, 0x%lx) failed", t, (unsigned long)acc_va);
@@ -926,7 +1001,8 @@ CaptureResult drive_capture_attach(pid_t target,
             LOG_W("[attach] PTRACE_CONT(tid=%d) failed after arm", t);
         }
     }
-    LOG_I("[attach] DR0 armed on %d/%zu tid(s)", n_armed, seized.size());
+    LOG_I("[attach] %s breakpoint armed on %d/%zu tid(s)",
+          use_soft_breakpoint ? "software" : "DR0", n_armed, seized.size());
     if (n_armed == 0) {
         LOG_E("[attach] could not arm DR0 on any thread");
         stop_notif_thread();
@@ -982,7 +1058,7 @@ CaptureResult drive_capture_attach(pid_t target,
             continue;
         }
         if (sig == SIGSTOP) {
-            arm_dr_on_tid(r, acc_va);
+            if (!use_soft_breakpoint) arm_dr_on_tid(r, acc_va);
             cont_with_sig(r, 0);
             continue;
         }
@@ -994,7 +1070,10 @@ CaptureResult drive_capture_attach(pid_t target,
                 cont_with_sig(r, 0);
                 continue;
             }
-            if (regs.rip == acc_va) {
+            bool at_capture_site = use_soft_breakpoint
+                ? (regs.rip == acc_va + 1)
+                : (regs.rip == acc_va);
+            if (at_capture_site) {
                 uint64_t reg_val = regs.rdx;
                 if (std::strcmp(acc_reg_name, "rax") == 0) reg_val = regs.rax;
                 else if (std::strcmp(acc_reg_name, "rcx") == 0) reg_val = regs.rcx;
@@ -1002,20 +1081,38 @@ CaptureResult drive_capture_attach(pid_t target,
                 uint8_t lo = uint8_t(reg_val & 0xff);
                 R.stream.push_back(lo);
                 ++R.total_traps;
+                if (use_soft_breakpoint) {
+                    int8_t displacement = static_cast<int8_t>(soft_instruction[3]);
+                    uint64_t destination = regs.rsp + int64_t(displacement);
+                    uint32_t value = static_cast<uint32_t>(reg_val);
+                    if (!poke_tracee_bytes(r, destination, &value, sizeof(value))) {
+                        LOG_E("[attach] failed to emulate accumulator mov: %s",
+                              strerror(errno));
+                        g_attach_interrupted.store(1, std::memory_order_relaxed);
+                    }
+                    regs.rip = acc_va + sizeof(soft_instruction);
+                    struct iovec set_iov{ &regs, sizeof(regs) };
+                    if (ptrace(PTRACE_SETREGSET, r, (void*)NT_PRSTATUS,
+                               &set_iov) < 0) {
+                        LOG_E("[attach] failed to advance past software breakpoint: %s",
+                              strerror(errno));
+                        g_attach_interrupted.store(1, std::memory_order_relaxed);
+                    }
+                }
                 if (g_verbose && (R.stream.size() % 32 == 0 || R.stream.size() <= 4)) {
-                    LOG_V("[attach] trap #%d tid=%d %s=0x%lx byte=0x%02x stream=%zu/256",
-                          R.total_traps, r, acc_reg_name, reg_val, lo,
+                    LOG_V("[attach] trap #%d tid=%d stream=%zu/256",
+                          R.total_traps, r,
                           R.stream.size());
                 }
             } else {
                 ++spurious_traps;
                 LOG_I("[attach] spurious SIGTRAP tid=%d rip=0x%lx (acc_va=0x%lx) — forwarding",
                       r, (unsigned long)regs.rip, (unsigned long)acc_va);
-                poke_dr(r, 6, 0);
+                if (!use_soft_breakpoint) poke_dr(r, 6, 0);
                 cont_with_sig(r, SIGTRAP);
                 continue;
             }
-            poke_dr(r, 6, 0);
+            if (!use_soft_breakpoint) poke_dr(r, 6, 0);
             cont_with_sig(r, 0);
             continue;
         }

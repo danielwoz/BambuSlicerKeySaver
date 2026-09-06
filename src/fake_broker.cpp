@@ -1,4 +1,5 @@
 #include "fake_broker.h"
+#include "envelope.h"
 #include "connect_redirect_embed.h"     // connect_redirect_embed_so + _len
 #include "watchdog_defeat_v2_embed.h"   // watchdog_defeat_v2_embed_so + _len
 #include "allow_ptrace_embed.h"         // allow_ptrace_embed_so + _len
@@ -16,6 +17,7 @@
 #include <chrono>
 #include <openssl/evp.h>
 #include <openssl/x509.h>
+#include <openssl/x509v3.h>
 #include <openssl/bio.h>
 #include <openssl/pem.h>
 #include <openssl/rand.h>
@@ -163,11 +165,16 @@ bool FakePrinterBroker::gen_ctx() {
     ASN1_INTEGER_set(X509_get_serialNumber(cert), 1);
     X509_gmtime_adj(X509_get_notBefore(cert), 0);
     X509_gmtime_adj(X509_get_notAfter(cert), 365 * 24 * 3600);
+    X509_set_version(cert, 2);
     X509_set_pubkey(cert, pkey);
     X509_NAME* name = X509_get_subject_name(cert);
     X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC,
-        (const unsigned char*)"bambu-fake-printer", -1, -1, 0);
+        (const unsigned char*)dev_id.c_str(), -1, -1, 0);
     X509_set_issuer_name(cert, name);
+    std::string san = "DNS:" + dev_id + ",IP:127.0.0.1,DNS:localhost";
+    X509_EXTENSION* ext = X509V3_EXT_conf_nid(nullptr, nullptr,
+        NID_subject_alt_name, san.data());
+    if (ext) { X509_add_ext(cert, ext, -1); X509_EXTENSION_free(ext); }
     X509_sign(cert, pkey, EVP_sha256());
 
     BIO* bio = BIO_new(BIO_s_mem());
@@ -248,6 +255,34 @@ bool FakePrinterBroker::mqtt_publish(SSL* ssl, const std::string& topic,
 
 void FakePrinterBroker::handle_client(SSL* ssl) {
     std::string security_topic = "device/" + dev_id + "/security";
+    std::string report_topic = "device/" + dev_id + "/report";
+    const std::string report =
+        "{\"print\":{\"command\":\"push_status\",\"sequence_id\":\"0\","
+        "\"result\":\"success\",\"fun\":\"4035FF1AFFF9CB7\",\"fun2\":\"1177\","
+        "\"cfg\":\"401C5FC298\",\"aux\":\"2001004\",\"stat\":\"600248000\","
+        "\"sec_link\":1,\"online\":{\"ahb\":true,\"rfid\":true,\"version\":7},"
+        "\"home_flag\":0,\"mc_print_stage\":\"1\"}}";
+    auto string_field = [](const std::string& json, const std::string& name) {
+        size_t pos = json.find("\"" + name + "\"");
+        std::string value;
+        if (pos == std::string::npos) return value;
+        pos = json.find(':', pos);
+        if (pos == std::string::npos) return value;
+        ++pos;
+        mini_json::skip_ws(json, pos);
+        mini_json::parse_string(json, pos, value);
+        return value;
+    };
+    auto escape = [](const std::string& value) {
+        std::string out;
+        for (char c : value) {
+            if (c == '\n') out += "\\n";
+            else if (c == '\r') out += "\\r";
+            else if (c == '"' || c == '\\') { out += '\\'; out += c; }
+            else out += c;
+        }
+        return out;
+    };
     bool conn_sent = false;
     while (true) {
         std::vector<uint8_t> body;
@@ -266,12 +301,29 @@ void FakePrinterBroker::handle_client(SSL* ssl) {
                 uint8_t suback[5] = {0x90, 0x03,
                     (uint8_t)(pid >> 8), (uint8_t)(pid & 0xff), 0x00};
                 ssl_write_all(ssl, suback, 5);
+                mqtt_publish(ssl, report_topic, report);
+                std::fprintf(stderr, "[fake-printer] synthetic secure capability report injected\n");
             }
         } else if (type == 3 && conn_sent) {  // PUBLISH from daemon
             if (body.size() < 2) continue;
             uint16_t tlen = ((uint16_t)body[0] << 8) | body[1];
             if (2 + tlen > body.size()) continue;
             std::string topic(body.begin() + 2, body.begin() + 2 + tlen);
+            size_t payload_offset = 2 + tlen + ((hdr & 0x06) ? 2 : 0);
+            if (payload_offset > body.size()) continue;
+            std::string payload(body.begin() + payload_offset, body.end());
+            if (topic == "device/" + dev_id + "/request" &&
+                string_field(payload, "command") == "app_cert_install") {
+                std::string seq = string_field(payload, "sequence_id");
+                std::string reply = "{\"security\":{\"command\":\"app_cert_install\","
+                    "\"sequence_id\":\"" + escape(seq) + "\",\"result\":\"SUCCESS\","
+                    "\"printer_cert\":\"" + escape(printer_cert_pem) + "\"}}";
+                mqtt_publish(ssl, report_topic, reply);
+                { std::lock_guard<std::mutex> lock(mu); cert_sent = true; }
+                cv.notify_all();
+                std::fprintf(stderr, "[fake-printer] modern certificate reply injected\n");
+
+            }
             if (topic == security_topic && !cert_sent) {
                 std::string pem_json;
                 pem_json.reserve(printer_cert_pem.size() + 64);
