@@ -60,6 +60,15 @@ uint64_t plugin_base();
 // from the stack-walk + disassembly.
 bool arm_flip_at(uint64_t branch_va, uint64_t verified_va);
 
+// Register a stepper-held worker thread: the background re-armer skips it
+// and programs the currently armed flip breakpoints onto it once.
+void flip_hold_worker(unsigned long tid);
+void flip_release_worker(unsigned long tid);
+
+// Program the currently armed flip breakpoints into a suspended thread's
+// CONTEXT (the stepper reprograms them before each resume slice).
+void flip_program_context(void* context);
+
 // A verification call-site frame return-address points right at a
 //   test al,al ; jnz <verified>   (verified when the bool != 0)
 // pattern. Decode it: on success fill *jnz_va (the conditional branch) and

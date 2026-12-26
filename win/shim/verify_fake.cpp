@@ -37,7 +37,6 @@ void logf(const char* fmt, ...) {
     std::vsnprintf(buf, sizeof(buf), fmt, ap);
     va_end(ap);
     std::fprintf(stderr, "[verify_fake] %s\n", buf);
-    std::fflush(stderr);
     if (g_log) { std::fprintf(g_log, "%s\n", buf); std::fflush(g_log); }
 }
 
@@ -480,7 +479,7 @@ LONG WINAPI hk_ncte(PHANDLE hOut, ACCESS_MASK am, void* oa, HANDLE proc, PVOID s
                     PVOID arg, ULONG flags, SIZE_T zb, SIZE_T ss, SIZE_T ms, void* al) {
     bool capture_on = g_plugin_thread_suspend.load(std::memory_order_relaxed);
     bool plug = caller_is_plugin(_ReturnAddress());
-    if (!plug && capture_on) plug = stack_has_plugin_frame();
+    if (!plug && capture_on && !g_in_plugin_thread_cb) plug = stack_has_plugin_frame();
     int max_hold = g_plugin_thread_max_hold.load(std::memory_order_relaxed);
     if (const char* hm = std::getenv("BBL_HOOK_MAX")) { int v = std::atoi(hm); if (v > 0) max_hold = v; }
     bool hold = plug && !g_in_plugin_thread_cb && g_plugin_thread_cb && capture_on &&

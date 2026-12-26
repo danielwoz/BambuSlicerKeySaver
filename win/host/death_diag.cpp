@@ -198,9 +198,22 @@ void park_watchdog(const char* fn) {
     for (;;) Sleep(1000000);   // park the exiting thread forever
 }
 
+static bool caller_in_host_exe(void* addr) {
+    HMODULE m = nullptr;
+    HMODULE self = GetModuleHandleA(nullptr);
+    if (!self) return false;
+    return GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                              GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                              (LPCSTR)addr, &m) && m == self;
+}
+static thread_local bool g_host_terminating = false;
 BOOL WINAPI hk_TerminateProcess(HANDLE h, UINT code) {
     bool self = (h == GetCurrentProcess() || h == (HANDLE)-1);
     if (self) {
+        if (caller_in_host_exe(_ReturnAddress())) {
+            g_host_terminating = true;   // direct host exit; skip diagnostic logging/Parking
+            return o_TerminateProcess(h, code);
+        }
         log_exit("TerminateProcess", _ReturnAddress(), code);
         if (g_park_all || (g_block && exit_is_watchdog())) park_watchdog("TerminateProcess");
     }
@@ -209,6 +222,7 @@ BOOL WINAPI hk_TerminateProcess(HANDLE h, UINT code) {
 LONG NTAPI hk_NtTerminateProcess(HANDLE h, LONG status) {
     bool self = (h == GetCurrentProcess() || h == (HANDLE)-1);
     if (self) {
+        if (g_host_terminating) return o_NtTerminateProcess(h, status);
         log_exit("NtTerminateProcess", _ReturnAddress(), (unsigned long)status);
         if (g_park_all || (g_block && exit_is_watchdog())) park_watchdog("NtTerminateProcess");
     }

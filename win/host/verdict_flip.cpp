@@ -1,4 +1,5 @@
 #include "verdict_flip.hpp"
+#include <unordered_set>
 
 #include <winsock2.h>
 #include <windows.h>
@@ -527,6 +528,8 @@ std::atomic<long long> g_flip_hits{0};
 PVOID                  g_flip_veh = nullptr;
 std::atomic<bool>      g_rearm_run{false};
 std::thread            g_rearm_thr;
+std::mutex             g_arm_mu;
+std::unordered_set<DWORD> g_held_tids;
 std::atomic<int>       g_rearm_pause{0};   // >0 -> re-armer must not suspend threads
 std::atomic<bool>      g_rearm_idle{true}; // re-armer currently not inside arm_all_slots
 
@@ -563,7 +566,7 @@ static void ctx_program(CONTEXT* c) {
     c->Dr6 = 0;
 }
 
-static void arm_thread(DWORD tid) {
+static void arm_thread_raw(DWORD tid) {
     if (tid == GetCurrentThreadId()) return;
     HANDLE h = OpenThread(THREAD_GET_CONTEXT | THREAD_SET_CONTEXT | THREAD_SUSPEND_RESUME,
                           FALSE, tid);
@@ -577,6 +580,12 @@ static void arm_thread(DWORD tid) {
     }
     ResumeThread(h);
     CloseHandle(h);
+}
+
+static void arm_thread(DWORD tid) {
+    std::lock_guard<std::mutex> lk(g_arm_mu);
+    if (g_held_tids.count(tid)) return;
+    arm_thread_raw(tid);
 }
 
 static void arm_all_slots() {
@@ -707,6 +716,19 @@ void flip_resume_rearm() {
 }
 
 void flip_rearm_now() { arm_all_slots(); }
+void flip_hold_worker(unsigned long tid) {
+    std::lock_guard<std::mutex> lk(g_arm_mu);
+    DWORD d = (DWORD)tid;
+    g_held_tids.insert(d);
+    arm_thread_raw(d);
+}
+void flip_release_worker(unsigned long tid) {
+    std::lock_guard<std::mutex> lk(g_arm_mu);
+    g_held_tids.erase((DWORD)tid);
+}
+void flip_program_context(void* ctx) {
+    if (ctx) ctx_program(static_cast<CONTEXT*>(ctx));
+}
 
 void flip_stop_background_rearm() { stop_rearm(); }
 

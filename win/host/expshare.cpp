@@ -1,4 +1,5 @@
 #include "expshare.hpp"
+#include "host/verdict_flip.hpp"
 #include "host/aes_tap.hpp"
 #include "output.h"
 #include "reconstruct.h"
@@ -74,12 +75,13 @@ static thread_local bool g_in_hook_creation = false;
 static FILE* g_hook_file = nullptr;
 static std::mutex g_hook_mu;
 
+constexpr size_t kHookSnapMax = 0x240;
 struct HookMemRec {
     uint32_t tid = 0;
     uint64_t hi = 0;
     uint64_t start = 0;
     uint32_t got = 0;
-    std::vector<uint8_t> data;
+    std::array<uint8_t, kHookSnapMax> data{};
 };
 static std::mutex g_hookmem_mu;
 static std::vector<HookMemRec> g_hookmem;
@@ -88,28 +90,34 @@ static std::atomic<bool> g_hookmem_enabled{false};
 static std::atomic<int> g_steppers_started{0};
 static std::atomic<int> g_steppers_active{0};
 static std::atomic<bool> g_stepper_abort{false};
+static std::atomic<long long> g_step_slices{0};
+static std::atomic<long long> g_step_getfail{0};
+static std::atomic<long long> g_step_setok{0};
+static std::atomic<long long> g_step_setfail{0};
 static CreateThreadFn g_orig_ct = nullptr;
 using NtCreateThreadExFn = NTSTATUS (NTAPI *)(PHANDLE, ACCESS_MASK, PVOID, HANDLE, PVOID, PVOID,
                                              ULONG, SIZE_T, SIZE_T, SIZE_T, PVOID);
 static NtCreateThreadExFn g_orig_ntct = nullptr;
 
-static void hook_write_snap(DWORD tid, uint64_t hi, uint64_t start, const uint8_t* data, uint32_t got) {
+static void publish_hook_records(const std::vector<HookMemRec>& recs) {
+    if (recs.empty()) return;
     if (g_hookmem_enabled.load(std::memory_order_relaxed)) {
         std::lock_guard<std::mutex> lk(g_hookmem_mu);
-        HookMemRec r;
-        r.tid = tid; r.hi = hi; r.start = start; r.got = got;
-        if (got && data) r.data.assign(data, data + got);
-        g_hookmem.push_back(std::move(r));
+        if (g_hookmem.capacity() < g_hookmem.size() + recs.size())
+            g_hookmem.reserve(g_hookmem.size() + recs.size() + 1024);
+        for (const auto& r : recs) g_hookmem.push_back(r);
         g_hookmem_count.store(g_hookmem.size(), std::memory_order_relaxed);
         return;
     }
     std::lock_guard<std::mutex> lk(g_hook_mu);
     if (!g_hook_file) return;
-    std::fwrite(&tid, 1, 4, g_hook_file);
-    std::fwrite(&hi, 1, 8, g_hook_file);
-    std::fwrite(&start, 1, 8, g_hook_file);
-    std::fwrite(&got, 1, 4, g_hook_file);
-    if (got) std::fwrite(data, 1, got, g_hook_file);
+    for (const auto& r : recs) {
+        std::fwrite(&r.tid, 1, 4, g_hook_file);
+        std::fwrite(&r.hi, 1, 8, g_hook_file);
+        std::fwrite(&r.start, 1, 8, g_hook_file);
+        std::fwrite(&r.got, 1, 4, g_hook_file);
+        if (r.got) std::fwrite(r.data.data(), 1, r.got, g_hook_file);
+    }
     std::fflush(g_hook_file);
 }
 
@@ -126,52 +134,109 @@ static DWORD WINAPI hook_stepper_entry(LPVOID param) {
     LARGE_INTEGER freq{}, t0{}, tn{};
     QueryPerformanceFrequency(&freq);
     LONGLONG ticks = (LONGLONG)((double)freq.QuadPart * (double)delay_us / 1000000.0);
-    std::vector<uint8_t> prev;
+    // Nothing between SuspendThread and ResumeThread may allocate or take a
+    // heap lock: the suspended worker itself can hold the process heap lock.
+    // Build snapshots in a pre-reserved per-stepper buffer and publish them
+    // only after the worker has been resumed (or has exited).
+    std::vector<uint8_t> data(kHookSnapMax, 0);
+    std::vector<uint8_t> prev(kHookSnapMax, 0);
+    std::vector<HookMemRec> local_recs;
+    local_recs.reserve(16384);
+    size_t prev_len = 0;
     bool have_prev = false;
+    long slices = 0, getfail = 0, setok = 0, setfail = 0, rec_count = 0;
+
+    DWORD first = ResumeThread(h);
+    if (first == (DWORD)-1 || first == 0) {
+        ResumeThread(h);
+        g_step_getfail.fetch_add(1, std::memory_order_relaxed);
+        std::fprintf(stderr, "[stepper tid=%lu] worker not suspended at start\n", (unsigned long)tid);
+        bbl::flip_release_worker(tid);
+        g_steppers_active.fetch_sub(1);
+        return 0;
+    }
+
     for (int si = 0; si < steps; ++si) {
         if (g_stepper_abort.load(std::memory_order_relaxed)) break;
-        DWORD old = ResumeThread(h);
-        if (old == (DWORD)-1) break;
-        if (old == 0) break;
+        // Rare fallback: reserve more capacity while the worker is running.
+        if (local_recs.size() >= local_recs.capacity())
+            local_recs.reserve(local_recs.capacity() ? local_recs.capacity() * 2 : 4096);
         QueryPerformanceCounter(&t0);
         while (true) {
             QueryPerformanceCounter(&tn);
             if (tn.QuadPart - t0.QuadPart >= ticks) break;
             YieldProcessor();
         }
-        SuspendThread(h);
-        CONTEXT c{};
-        c.ContextFlags = CONTEXT_CONTROL;
-        if (GetThreadContext(h, &c) && c.Rsp) {
-            MEMORY_BASIC_INFORMATION mbi{};
-            if (VirtualQuery((LPCVOID)(uintptr_t)c.Rsp, &mbi, sizeof mbi)) {
-                uint64_t hi = (uint64_t)(uintptr_t)mbi.BaseAddress + (uint64_t)mbi.RegionSize;
-                uint64_t sa = c.Rsp + 0x10d0;
-                if (hi > sa) {
-                    size_t want = std::min<uint64_t>(0x240, hi - sa);
-                    std::vector<uint8_t> data(want, 0);
-                    size_t off = 0;
-                    while (off < want) {
-                        size_t chunk = std::min<size_t>(4096 - (size_t)((sa + off) & 4095), want - off);
-                        if (!safe_copy(data.data() + off, (const void*)(uintptr_t)(sa + off), chunk)) break;
-                        off += chunk;
-                    }
-                    if (off >= 0x100) {
-                        data.resize(off);
-                        bool changed = !have_prev || data != prev;
-                        if (changed) {
-                            hook_write_snap(tid, hi, sa, data.data(), (uint32_t)off);
-                            prev.swap(data);
-                            have_prev = true;
+        DWORD suspOld = SuspendThread(h);
+        ++slices;
+
+        bool changed = false;
+        uint64_t snap_hi = 0, snap_start = 0;
+        uint32_t snap_len = 0;
+
+        if (suspOld != (DWORD)-1) {
+            CONTEXT c{};
+            c.ContextFlags = CONTEXT_CONTROL | CONTEXT_DEBUG_REGISTERS;
+            if (GetThreadContext(h, &c) && c.Rsp) {
+                bbl::flip_program_context(&c);
+                c.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+                if (SetThreadContext(h, &c)) ++setok; else ++setfail;
+                c.ContextFlags = CONTEXT_CONTROL;
+                MEMORY_BASIC_INFORMATION mbi{};
+                if (VirtualQuery((LPCVOID)(uintptr_t)c.Rsp, &mbi, sizeof mbi)) {
+                    uint64_t hi = (uint64_t)(uintptr_t)mbi.BaseAddress + (uint64_t)mbi.RegionSize;
+                    uint64_t sa = c.Rsp + 0x10d0;
+                    if (hi > sa) {
+                        size_t want = std::min<uint64_t>(kHookSnapMax, hi - sa);
+                        size_t off = 0;
+                        while (off < want) {
+                            size_t chunk = std::min<size_t>(4096 - (size_t)((sa + off) & 4095), want - off);
+                            if (!safe_copy(data.data() + off, (const void*)(uintptr_t)(sa + off), chunk)) break;
+                            off += chunk;
+                        }
+                        if (off >= 0x100) {
+                            if (!have_prev || off != prev_len ||
+                                std::memcmp(data.data(), prev.data(), off) != 0) {
+                                std::memcpy(prev.data(), data.data(), off);
+                                prev_len = off;
+                                have_prev = true;
+                                changed = true;
+                                snap_hi = hi; snap_start = sa;
+                                snap_len = (uint32_t)off;
+                            }
                         }
                     }
                 }
+            } else {
+                ++getfail;
             }
         }
+
+        if (changed) {
+            // local_recs has spare capacity, so this copies the inline record
+            // without a heap allocation while the worker is suspended.
+            HookMemRec r{};
+            r.tid = tid; r.hi = snap_hi; r.start = snap_start; r.got = snap_len;
+            std::memcpy(r.data.data(), prev.data(), snap_len);
+            local_recs.push_back(r);
+            ++rec_count;
+        }
+
+        if (suspOld != (DWORD)-1) ResumeThread(h);
+
         DWORD code = 0;
         if (GetExitCodeThread(h, &code) && code != STILL_ACTIVE) break;
     }
     ResumeThread(h);
+    publish_hook_records(local_recs);
+    g_step_slices.fetch_add(slices, std::memory_order_relaxed);
+    g_step_getfail.fetch_add(getfail, std::memory_order_relaxed);
+    g_step_setok.fetch_add(setok, std::memory_order_relaxed);
+    g_step_setfail.fetch_add(setfail, std::memory_order_relaxed);
+    std::fprintf(stderr, "[stepper tid=%lu slices=%ld getfail=%ld setok=%ld setfail=%ld recs=%ld abort=%d]\n",
+                 (unsigned long)tid, slices, getfail, setok, setfail, rec_count,
+                 (int)g_stepper_abort.load(std::memory_order_relaxed));
+    bbl::flip_release_worker(tid);
     g_steppers_active.fetch_sub(1);
     return 0;
 }
@@ -235,6 +300,7 @@ static NTSTATUS NTAPI hk_NtCreateThreadEx(PHANDLE ph, ACCESS_MASK da, PVOID oa, 
 
 static void plugin_thread_cb(void* hptr, unsigned long tid) {
     HANDLE h = (HANDLE)hptr;
+    if (tid) bbl::flip_hold_worker(tid);
     HookJob* job = new HookJob{h, (DWORD)tid};
     g_steppers_started.fetch_add(1);
     g_steppers_active.fetch_add(1);
@@ -2025,18 +2091,36 @@ static BIGNUM* base_from_table_bytes(const uint8_t* tbl, size_t n,
 }
 
 static bool build_contribution_map(const BIGNUM* base, const BIGNUM* N, BN_CTX* ctx,
-                                   std::unordered_map<std::string, uint32_t>& cmap) {
+                                   std::unordered_map<std::string, uint32_t>& cmap,
+                                   std::vector<std::string>& invpow) {
     cmap.clear();
     cmap.reserve(70000);
+    invpow.clear();
+    invpow.reserve(65536);
     BIGNUM* x = BN_new();
-    if (!x) return false;
-    BN_one(x);
-    for (uint32_t C = 0; C < 65536; ++C) {
-        std::string key = bn_key_le256(x);
-        cmap.emplace(key, C);
-        if (!BN_mod_mul(x, x, base, N, ctx)) { BN_free(x); return false; }
+    BIGNUM* xi = BN_new();
+    BIGNUM* invbase = BN_new();
+    if (!x || !xi || !invbase) {
+        if (x) BN_free(x);
+        if (xi) BN_free(xi);
+        if (invbase) BN_free(invbase);
+        return false;
     }
-    BN_free(x);
+    BN_one(x);
+    BN_one(xi);
+    if (!BN_mod_inverse(invbase, base, N, ctx)) {
+        BN_free(x); BN_free(xi); BN_free(invbase);
+        return false;
+    }
+    for (uint32_t C = 0; C < 65536; ++C) {
+        cmap.emplace(bn_key_le256(x), C);
+        invpow.push_back(bn_key_le256(xi));
+        if (!BN_mod_mul(x, x, base, N, ctx) || !BN_mod_mul(xi, xi, invbase, N, ctx)) {
+            BN_free(x); BN_free(xi); BN_free(invbase);
+            return false;
+        }
+    }
+    BN_free(x); BN_free(xi); BN_free(invbase);
     return true;
 }
 
@@ -2044,6 +2128,7 @@ static bool reconstruct_chain_for_tid(DWORD tid,
                                       const std::vector<const HookMemRec*>& recs,
                                       const BIGNUM* N, const BIGNUM* base, BN_CTX* ctx,
                                       const std::unordered_map<std::string, uint32_t>& cmap,
+                                      const std::vector<std::string>& invpow,
                                       BIGNUM** out_exp, BIGNUM** out_last,
                                       int* out_bits, int* out_ok, int* out_fails) {
     std::vector<uint64_t> anchors;
@@ -2087,6 +2172,7 @@ static bool reconstruct_chain_for_tid(DWORD tid,
         BIGNUM* y = BN_new();
         BIGNUM* r = BN_new();
         BIGNUM* invcur = BN_new();
+        BIGNUM* invc = BN_new();
         BIGNUM* verify = BN_new();
         BN_one(last); BN_zero(exp); BN_one(invlast);
         int accepted = 0, fails = 0;
@@ -2109,7 +2195,11 @@ static bool reconstruct_chain_for_tid(DWORD tid,
                 BN_add_word(exp, contrib);
                 BN_copy(last, y);
                 ++accepted;
-                if (!BN_mod_inverse(invlast, last, N, ctx)) { inv_failed = true; break; }
+                if (contrib >= invpow.size() ||
+                    !BN_lebin2bn(reinterpret_cast<const uint8_t*>(invpow[contrib].data()), 256, invc) ||
+                    !BN_mod_mul(invlast, invcur, invc, N, ctx)) {
+                    inv_failed = true; break;
+                }
             } else {
                 ++fails;
             }
@@ -2122,11 +2212,11 @@ static bool reconstruct_chain_for_tid(DWORD tid,
         if (verified) {
             *out_exp = exp; *out_last = last;
             *out_bits = BN_num_bits(exp); *out_ok = accepted; *out_fails = fails;
-            BN_free(invlast); BN_free(y); BN_free(r); BN_free(invcur); BN_free(verify);
+            BN_free(invlast); BN_free(y); BN_free(r); BN_free(invcur); BN_free(invc); BN_free(verify);
             return true;
         }
         BN_free(last); BN_free(exp); BN_free(invlast); BN_free(y);
-        BN_free(r); BN_free(invcur); BN_free(verify);
+        BN_free(r); BN_free(invcur); BN_free(invc); BN_free(verify);
         return false;
     };
 
@@ -2168,6 +2258,126 @@ static bn::BigInt bignum_to_bigint(const BIGNUM* x) {
     return bn::from_bytes_be(be.data(), be.size());
 }
 
+static std::vector<uint8_t> bn_bytes_be(const BIGNUM* x) {
+    int n = BN_num_bytes(x);
+    if (n <= 0) return std::vector<uint8_t>{0};
+    std::vector<uint8_t> b((size_t)n);
+    BN_bn2bin(x, b.data());
+    return b;
+}
+static std::vector<uint8_t> der_len_bytes(size_t n) {
+    std::vector<uint8_t> v;
+    if (n < 0x80) { v.push_back((uint8_t)n); return v; }
+    std::vector<uint8_t> tmp;
+    while (n) { tmp.push_back((uint8_t)(n & 0xff)); n >>= 8; }
+    v.push_back((uint8_t)(0x80 | tmp.size()));
+    for (auto it = tmp.rbegin(); it != tmp.rend(); ++it) v.push_back(*it);
+    return v;
+}
+static std::vector<uint8_t> der_int_bytes(const std::vector<uint8_t>& mag) {
+    std::vector<uint8_t> body;
+    if (!mag.empty() && (mag[0] & 0x80)) body.push_back(0x00);
+    body.insert(body.end(), mag.begin(), mag.end());
+    std::vector<uint8_t> v{0x02};
+    auto l = der_len_bytes(body.size());
+    v.insert(v.end(), l.begin(), l.end());
+    v.insert(v.end(), body.begin(), body.end());
+    return v;
+}
+static std::vector<uint8_t> der_bn_int(const BIGNUM* x) {
+    return der_int_bytes(bn_bytes_be(x));
+}
+static std::vector<uint8_t> der_seq_bytes(const std::vector<uint8_t>& body) {
+    std::vector<uint8_t> v{0x30};
+    auto l = der_len_bytes(body.size());
+    v.insert(v.end(), l.begin(), l.end());
+    v.insert(v.end(), body.begin(), body.end());
+    return v;
+}
+static std::string base64_enc(const std::vector<uint8_t>& in) {
+    static const char* T =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string o; size_t i = 0;
+    for (; i + 3 <= in.size(); i += 3) {
+        uint32_t n = ((uint32_t)in[i] << 16) | ((uint32_t)in[i + 1] << 8) | in[i + 2];
+        o += T[(n >> 18) & 63]; o += T[(n >> 12) & 63];
+        o += T[(n >> 6) & 63];  o += T[n & 63];
+    }
+    if (in.size() - i == 1) {
+        uint32_t n = (uint32_t)in[i] << 16;
+        o += T[(n >> 18) & 63]; o += T[(n >> 12) & 63]; o += "==";
+    } else if (in.size() - i == 2) {
+        uint32_t n = ((uint32_t)in[i] << 16) | ((uint32_t)in[i + 1] << 8);
+        o += T[(n >> 18) & 63]; o += T[(n >> 12) & 63]; o += T[(n >> 6) & 63]; o += "=";
+    }
+    return o;
+}
+static std::string pem_wrap_bytes(const char* label, const std::vector<uint8_t>& der) {
+    std::string b = base64_enc(der), o;
+    o += "-----BEGIN "; o += label; o += "-----\n";
+    for (size_t i = 0; i < b.size(); i += 64) { o += b.substr(i, 64); o += "\n"; }
+    o += "-----END "; o += label; o += "-----\n";
+    return o;
+}
+static bool write_text_file(const std::string& path, const std::string& data) {
+    FILE* f = std::fopen(path.c_str(), "wb");
+    if (!f) return false;
+    if (!data.empty()) std::fwrite(data.data(), 1, data.size(), f);
+    std::fclose(f);
+    return true;
+}
+static std::string bn_hex_lower(const BIGNUM* x) {
+    char* h = BN_bn2hex(x);
+    if (!h) return {};
+    std::string r(h);
+    OPENSSL_free(h);
+    for (char& c : r) if (c >= 'A' && c <= 'F') c = (char)(c + ('a' - 'A'));
+    return r;
+}
+static bool write_exp_pem_bn(const std::string& pem_path, const BIGNUM* N,
+                             const BIGNUM* d, const BIGNUM* p, const BIGNUM* q,
+                             const BIGNUM* dp, const BIGNUM* dq, BN_CTX* ctx) {
+    BIGNUM* qinv = BN_new();
+    if (!qinv) return false;
+    bool inv_ok = BN_mod_inverse(qinv, q, p, ctx) != nullptr;
+    if (!inv_ok) { BN_free(qinv); return false; }
+    std::vector<uint8_t> body;
+    auto app = [&](const std::vector<uint8_t>& v) { body.insert(body.end(), v.begin(), v.end()); };
+    app(der_int_bytes(std::vector<uint8_t>{0x00}));              // version 0
+    app(der_bn_int(N));
+    app(der_int_bytes(std::vector<uint8_t>{0x01, 0x00, 0x01}));  // e = 65537
+    app(der_bn_int(d)); app(der_bn_int(p)); app(der_bn_int(q));
+    app(der_bn_int(dp)); app(der_bn_int(dq)); app(der_bn_int(qinv));
+    BN_free(qinv);
+    if (!write_text_file(pem_path, pem_wrap_bytes("RSA PRIVATE KEY", der_seq_bytes(body)))) {
+        return false;
+    }
+    std::vector<uint8_t> rpk;
+    { auto ni = der_bn_int(N);
+      auto ei = der_int_bytes(std::vector<uint8_t>{0x01, 0x00, 0x01});
+      rpk.insert(rpk.end(), ni.begin(), ni.end());
+      rpk.insert(rpk.end(), ei.begin(), ei.end()); }
+    std::vector<uint8_t> rsa_pub = der_seq_bytes(rpk);
+    std::vector<uint8_t> bitstr{0x03};
+    { std::vector<uint8_t> b{0x00};
+      b.insert(b.end(), rsa_pub.begin(), rsa_pub.end());
+      auto l = der_len_bytes(b.size());
+      bitstr.insert(bitstr.end(), l.begin(), l.end());
+      bitstr.insert(bitstr.end(), b.begin(), b.end()); }
+    static const uint8_t kRsaAlgId[] = {
+        0x30,0x0d,0x06,0x09,0x2a,0x86,0x48,0x86,0xf7,0x0d,0x01,0x01,0x01,0x05,0x00};
+    std::vector<uint8_t> spki(kRsaAlgId, kRsaAlgId + sizeof kRsaAlgId);
+    spki.insert(spki.end(), bitstr.begin(), bitstr.end());
+    auto slash = pem_path.find_last_of("/\\");
+    std::string dir = (slash == std::string::npos) ? "." : pem_path.substr(0, slash);
+    std::string pub = dir + "/slicer_pubkey.pem";
+    if (write_text_file(pub, pem_wrap_bytes("PUBLIC KEY", der_seq_bytes(spki))))
+        std::fprintf(stderr, "[ info] slicer_pubkey.pem written: %s\n", pub.c_str());
+    else
+        std::fprintf(stderr, "[ warn] could not write slicer_pubkey.pem\n");
+    return true;
+}
+
 static bool factor_and_write_exp_key(const BIGNUM* N, const BIGNUM* total,
                                      BN_CTX* ctx, const std::string& out_path,
                                      std::string& detail) {
@@ -2198,7 +2408,10 @@ static bool factor_and_write_exp_key(const BIGNUM* N, const BIGNUM* total,
     int s = 0;
     while (!BN_is_odd(t)) { BN_rshift1(t, t); ++s; }
     BN_copy(nm1, N); BN_sub_word(nm1, 1);
+    auto f_t0 = std::chrono::steady_clock::now();
+    unsigned long tried_a = 0;
     for (unsigned long a = 2; a < 2000 && !p; ++a) {
+        ++tried_a;
         BN_set_word(x, a);
         if (!BN_mod_exp(y, x, t, N, ctx)) break;
         BN_copy(x, y);
@@ -2214,6 +2427,9 @@ static bool factor_and_write_exp_key(const BIGNUM* N, const BIGNUM* total,
             BN_copy(x, y);
         }
     }
+    long long f_ms = (long long)std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - f_t0).count();
+    std::fprintf(stderr, "[exp-timing] factor_trial_ms=%lld tried_a=%lu s=%d\n", f_ms, tried_a, s);
     bool ok = false;
     if (p) {
         BN_div(q, nullptr, N, p, ctx);
@@ -2235,33 +2451,22 @@ static bool factor_and_write_exp_key(const BIGNUM* N, const BIGNUM* total,
     if (!ok) {
         detail = "factoring or lambda consistency check failed";
     } else {
-        bn::BigInt Nbi = bignum_to_bigint(N);
-        DRecon rec;
-        rec.ok = true;
-        rec.mode = "exp_shares";
-        rec.p = bignum_to_bigint(p);
-        rec.q = bignum_to_bigint(q);
-        rec.d = bignum_to_bigint(dpriv);
-        rec.dp = bignum_to_bigint(dp);
-        rec.dq = bignum_to_bigint(dq);
         auto slash = out_path.find_last_of("/\\");
         std::string dir = (slash == std::string::npos) ? std::string() : out_path.substr(0, slash + 1);
         std::string pem_path = dir + "slicer_key.pem";
-        if (!write_pem_output(pem_path, rec, Nbi)) {
+        if (!write_exp_pem_bn(pem_path, N, dpriv, p, q, dp, dq, ctx)) {
             detail = "failed to write PEM";
             ok = false;
         } else {
             FILE* kf = std::fopen(out_path.c_str(), "w");
             if (kf) {
+                std::string hN = bn_hex_lower(N), hd = bn_hex_lower(dpriv),
+                            hp = bn_hex_lower(p), hq = bn_hex_lower(q),
+                            hdp = bn_hex_lower(dp), hdq = bn_hex_lower(dq);
                 std::fprintf(kf,
                     "# Slicer RSA-2048 private key - exponent-share capture (Windows)\n"
                     "N=%s\nE=65537\nd=%s\np=%s\nq=%s\ndp=%s\ndq=%s\n",
-                    bn::to_hex_str(Nbi, false).c_str(),
-                    bn::to_hex_str(rec.d, false).c_str(),
-                    bn::to_hex_str(rec.p, false).c_str(),
-                    bn::to_hex_str(rec.q, false).c_str(),
-                    bn::to_hex_str(rec.dp, false).c_str(),
-                    bn::to_hex_str(rec.dq, false).c_str());
+                    hN.c_str(), hd.c_str(), hp.c_str(), hq.c_str(), hdp.c_str(), hdq.c_str());
                 std::fclose(kf);
                 std::fprintf(stderr, "[exp-capture] key metadata -> %s\n", out_path.c_str());
             }
@@ -2282,6 +2487,11 @@ static bool recover_exp_key_from_memory(const BIGNUM* N, BN_CTX* ctx,
                                         const std::vector<std::vector<uint8_t>>& descs,
                                         const std::string& out_path,
                                         int* out_chains, std::string& detail) {
+    auto rec_t0 = std::chrono::steady_clock::now();
+    auto rec_ms = [&]() -> long long {
+        return (long long)std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - rec_t0).count();
+    };
     // Distinct power-table bases observed while the signing workers ran.
     std::vector<BIGNUM*> bases;
     std::unordered_set<std::string> base_keys;
@@ -2294,6 +2504,7 @@ static bool recover_exp_key_from_memory(const BIGNUM* N, BN_CTX* ctx,
         else BN_free(b);
     }
     std::fprintf(stderr, "[exp-capture] distinct power-table bases=%zu\n", bases.size());
+    std::fprintf(stderr, "[exp-timing] bases_ms=%lld\n", rec_ms());
     std::fflush(stderr);
 
     // Descriptor final-power candidates (parsed once; BIGNUMs created per match).
@@ -2320,6 +2531,7 @@ static bool recover_exp_key_from_memory(const BIGNUM* N, BN_CTX* ctx,
         }
     }
     std::fprintf(stderr, "[exp-capture] descriptor final candidates=%zu\n", desc_cands.size());
+    std::fprintf(stderr, "[exp-timing] descs_ms=%lld\n", rec_ms());
     std::fflush(stderr);
 
     struct Group { DWORD tid; std::vector<const HookMemRec*> recs; };
@@ -2329,17 +2541,29 @@ static bool recover_exp_key_from_memory(const BIGNUM* N, BN_CTX* ctx,
     for (const auto& kv : by_tid) tids.push_back(kv.first);
     std::sort(tids.begin(), tids.end());
     std::fprintf(stderr, "[exp-capture] hook records=%zu tids=%zu\n", g_hookmem.size(), tids.size());
+    std::fprintf(stderr, "[exp-timing] hook_group_ms=%lld\n", rec_ms());
     std::fflush(stderr);
 
     for (BIGNUM* base : bases) {
+        auto cm_t0 = std::chrono::steady_clock::now();
         std::unordered_map<std::string, uint32_t> cmap;
-        if (!build_contribution_map(base, N, ctx, cmap)) continue;
+        std::vector<std::string> invpow;
+        if (!build_contribution_map(base, N, ctx, cmap, invpow)) continue;
+        long long cm_ms = (long long)std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - cm_t0).count();
         std::vector<ProdChain> chains;
+        auto ch_t0 = std::chrono::steady_clock::now();
+        long long chain_total_ms = 0, match_total_ms = 0;
         for (DWORD tid : tids) {
             BIGNUM* exp = nullptr; BIGNUM* last = nullptr;
             int bits = 0, ok = 0, fails = 0;
-            if (!reconstruct_chain_for_tid(tid, by_tid[tid], N, base, ctx, cmap,
-                                           &exp, &last, &bits, &ok, &fails)) continue;
+            auto rc_t0 = std::chrono::steady_clock::now();
+            bool rc_ok = reconstruct_chain_for_tid(tid, by_tid[tid], N, base, ctx, cmap, invpow,
+                                                   &exp, &last, &bits, &ok, &fails);
+            chain_total_ms += (long long)std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - rc_t0).count();
+            if (!rc_ok) continue;
+            auto mt_t0 = std::chrono::steady_clock::now();
             ProdChain c;
             c.tid = tid; c.exp = exp; c.last = last; c.bits = bits; c.ok = ok; c.fails = fails;
             BIGNUM* invlast = BN_new();
@@ -2375,8 +2599,12 @@ static bool recover_exp_key_from_memory(const BIGNUM* N, BN_CTX* ctx,
                 c.matched = true; c.ext_c = bestC; c.hi = bestHi; c.hi_valid = bestValid;
                 BN_add_word(c.nexp, bestC);
             }
+            match_total_ms += (long long)std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - mt_t0).count();
             chains.push_back(c);
         }
+        std::fprintf(stderr, "[exp-timing] cmap_ms=%lld reconstruct_ms=%lld match_ms=%lld\n",
+                     cm_ms, chain_total_ms, match_total_ms);
         {
             char* bhx = BN_bn2hex(base);
             std::string h = bhx ? std::string(bhx) : std::string("?");
@@ -2405,13 +2633,19 @@ static bool recover_exp_key_from_memory(const BIGNUM* N, BN_CTX* ctx,
                                  (unsigned long)c.tid, BN_num_bits(c.nexp), c.ok, c.fails);
                 }
             }
+            std::fprintf(stderr, "[exp-timing] pre_factor_ms=%lld\n", rec_ms());
+            auto fac_t0 = std::chrono::steady_clock::now();
             bool ok = factor_and_write_exp_key(N, total, ctx, out_path, detail);
+            std::fprintf(stderr, "[exp-timing] factor_write_ms=%lld\n",
+                         (long long)std::chrono::duration_cast<std::chrono::milliseconds>(
+                             std::chrono::steady_clock::now() - fac_t0).count());
             BN_free(sumtmp);
             BN_free(total);
             if (ok) {
                 *out_chains = (int)chains.size();
                 free_prod_chains(chains);
                 for (BIGNUM* b : bases) BN_free(b);
+                std::fprintf(stderr, "[exp-timing] recovery_total_ms=%lld\n", rec_ms());
                 return true;
             }
             std::fprintf(stderr, "[exp-capture] candidate base did not factor: %s\n", detail.c_str());
@@ -2428,7 +2662,6 @@ ExpCaptureResult capture_exp_shares_and_recover(const std::string& app_cert_pem,
                                                 int seconds,
                                                 const std::string& out_path) {
     ExpCaptureResult res;
-    std::setvbuf(stderr, nullptr, _IONBF, 0);
     BIGNUM* N = modulus_from_app_cert_pem(app_cert_pem);
     BN_CTX* bnctx = BN_CTX_new();
     if (!N || !bnctx) {
@@ -2565,11 +2798,16 @@ ExpCaptureResult capture_exp_shares_and_recover(const std::string& app_cert_pem,
             std::chrono::steady_clock::now() - t0).count();
         if (elapsed / 2000 != last_progress) {
             last_progress = elapsed / 2000;
-            std::fprintf(stderr, "[exp-capture] wait %ldms started=%d active=%d hook_recs=%zu tables=%zu descs=%zu\n",
+            std::fprintf(stderr, "[exp-capture] wait %ldms started=%d active=%d hook_recs=%zu tables=%zu descs=%zu flip_hits=%lld slices=%lld getfail=%lld setok=%lld setfail=%lld\n",
                          elapsed, g_steppers_started.load(), g_steppers_active.load(),
                          g_hookmem_count.load(std::memory_order_relaxed),
                          table_count.load(std::memory_order_relaxed),
-                         desc_count.load(std::memory_order_relaxed));
+                         desc_count.load(std::memory_order_relaxed),
+                         bbl::verdict_flip_hits(),
+                         g_step_slices.load(std::memory_order_relaxed),
+                         g_step_getfail.load(std::memory_order_relaxed),
+                         g_step_setok.load(std::memory_order_relaxed),
+                         g_step_setfail.load(std::memory_order_relaxed));
         }
         if (g_steppers_started.load() >= 10 && g_steppers_active.load() == 0) {
             started_all = true;
@@ -2597,6 +2835,7 @@ ExpCaptureResult capture_exp_shares_and_recover(const std::string& app_cert_pem,
     stop.store(true, std::memory_order_relaxed);
     if (poller.joinable()) poller.join();
     stop_thread_hook_mem();
+    bbl::flip_stop_background_rearm();
     // The trigger thread can still be inside a blocking send_message call; it
     // is detached and will end when the process exits.
     if (trig.joinable()) trig.detach();

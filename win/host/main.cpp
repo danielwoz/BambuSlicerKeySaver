@@ -1315,7 +1315,17 @@ int run_capture_with_ui(const CaptureUI* ui) {
 }
 
 int main(int argc, char** argv) {
-    std::setvbuf(stderr, nullptr, _IONBF, 0);
+    // Capture-path logs are written to a redirected file on slow media; buffer
+    // them for the run and flush before the final exit.
+    static char errbuf[1 << 20];
+    static char outbuf[1 << 16];
+    const char* unbuf = std::getenv("BBL_UNBUFFERED");
+    if (has_flag(argc, argv, "--exp-capture") && !(unbuf && unbuf[0])) {
+        std::setvbuf(stderr, errbuf, _IOFBF, sizeof errbuf);
+        std::setvbuf(stdout, outbuf, _IOFBF, sizeof outbuf);
+    } else {
+        std::setvbuf(stderr, nullptr, _IONBF, 0);
+    }
     // Bare launch (double-click, no arguments) -> the friendly GUI, which runs the
     // full auto-capture and shows a spinner + a per-key success line, hiding the
     // console log. Any argument (a mode flag, or a spawned worker) uses the CLI.
