@@ -110,6 +110,7 @@ fn_idp   o_idp   = nullptr;
 fn_crdp  o_crdp  = nullptr;
 fn_ntqip o_ntqip = nullptr;
 std::atomic<int> g_threads_created{0};
+bool g_ncte_hook_installed = false;
 
 // Is the return address inside the network plugin? Resolved lazily
 // (the plugin loads after we install). Uses the trampoline to avoid recursion.
@@ -345,7 +346,7 @@ DWORD WINAPI hk_gmfa(HMODULE hMod, LPSTR fn, DWORD sz) {
 BOOL WINAPI hk_cgcc(HCERTCHAINENGINE eng, PCCERT_CONTEXT cert, LPFILETIME t, HCERTSTORE store,
                     PCERT_CHAIN_PARA para, DWORD flags, LPVOID res, PCCERT_CHAIN_CONTEXT* out) {
     BOOL r = o_cgcc(eng, cert, t, store, para, flags, res, out);
-    if (r && out && *out && caller_is_plugin(_ReturnAddress())) {
+    if (r && out && *out && caller_is_plugin_or_anon(_ReturnAddress())) {
         CERT_CHAIN_CONTEXT* c = const_cast<CERT_CHAIN_CONTEXT*>(*out);
         c->TrustStatus.dwErrorStatus = CERT_TRUST_NO_ERROR;
         for (DWORD i = 0; i < c->cChain; ++i) {
@@ -362,7 +363,7 @@ BOOL WINAPI hk_cgcc(HCERTCHAINENGINE eng, PCCERT_CONTEXT cert, LPFILETIME t, HCE
 BOOL WINAPI hk_cvccp(LPCSTR policy, PCCERT_CHAIN_CONTEXT chain, PCERT_CHAIN_POLICY_PARA para,
                      PCERT_CHAIN_POLICY_STATUS status) {
     BOOL r = o_cvccp(policy, chain, para, status);
-    if (status && caller_is_plugin(_ReturnAddress())) {
+    if (status && caller_is_plugin_or_anon(_ReturnAddress())) {
         logf("CertVerifyCertificateChainPolicy(plugin) policy=%p prev_err=0x%lx -> 0",
              (void*)policy, status->dwError);
         status->dwError = 0;
@@ -453,13 +454,51 @@ LONG NTAPI hk_ntqip(HANDLE proc, ULONG cls, PVOID info, ULONG len, PULONG retlen
 
 // Diagnostic: does the plugin spawn a thread per signature? Log creations whose
 // caller is the plugin, with the start routine.
+using PluginThreadCb = void (*)(void*, unsigned long);
+static PluginThreadCb g_plugin_thread_cb = nullptr;
+static std::atomic<bool> g_plugin_thread_suspend{false};
+static std::atomic<int> g_plugin_thread_max_hold{0};
+
+static bool stack_has_plugin_frame() {
+    HMODULE pm = GetModuleHandleA("bambu_networking.dll");
+    if (!pm) return false;
+    void* fr[32] = {};
+    USHORT n = CaptureStackBackTrace(1, 32, fr, nullptr);
+    for (USHORT i = 0; i < n; ++i) {
+        HMODULE mh = nullptr;
+        if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                               GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                               (LPCSTR)fr[i], &mh) && mh == pm) return true;
+    }
+    return false;
+}
+
+static thread_local bool g_in_plugin_thread_cb = false;
+static std::atomic<int> g_held_threads{0};
+
 LONG WINAPI hk_ncte(PHANDLE hOut, ACCESS_MASK am, void* oa, HANDLE proc, PVOID start,
                     PVOID arg, ULONG flags, SIZE_T zb, SIZE_T ss, SIZE_T ms, void* al) {
+    bool capture_on = g_plugin_thread_suspend.load(std::memory_order_relaxed);
     bool plug = caller_is_plugin(_ReturnAddress());
-    LONG r = o_ncte(hOut, am, oa, proc, start, arg, flags, zb, ss, ms, al);
+    if (!plug && capture_on) plug = stack_has_plugin_frame();
+    int max_hold = g_plugin_thread_max_hold.load(std::memory_order_relaxed);
+    if (const char* hm = std::getenv("BBL_HOOK_MAX")) { int v = std::atoi(hm); if (v > 0) max_hold = v; }
+    bool hold = plug && !g_in_plugin_thread_cb && g_plugin_thread_cb && capture_on &&
+                (max_hold == 0 || g_held_threads.load() < max_hold);
+    LONG r = o_ncte(hOut, am, oa, proc, start, arg, flags | (hold ? 1u : 0u), zb, ss, ms, al);
     if (plug) {
         int n = g_threads_created.fetch_add(1) + 1;
-        logf("NtCreateThreadEx(plugin) #%d start=%p", n, start);
+        if (capture_on) logf("NtCreateThreadEx(plugin) #%d start=%p", n, start);
+        if (hold && r >= 0 && hOut && *hOut && g_plugin_thread_cb) {
+            DWORD tid = 0;
+            HMODULE k32 = GetModuleHandleA("kernel32.dll");
+            DWORD (WINAPI *get_tid)(HANDLE) = k32 ? (DWORD (WINAPI *)(HANDLE))GetProcAddress(k32, "GetThreadId") : nullptr;
+            if (get_tid) tid = get_tid(*hOut);
+            g_held_threads.fetch_add(1);
+            g_in_plugin_thread_cb = true;
+            g_plugin_thread_cb((void*)*hOut, (unsigned long)tid);
+            g_in_plugin_thread_cb = false;
+        }
     }
     return r;
 }
@@ -571,6 +610,30 @@ bool create(void* target, void* detour, void** orig, const char* label) {
 }  // namespace
 
 namespace bbl {
+
+bool install_thread_creation_hook() {
+    if (g_ncte_hook_installed) return true;
+    HMODULE nt = GetModuleHandleW(L"ntdll.dll");
+    void* target = nt ? (void*)GetProcAddress(nt, "NtCreateThreadEx") : nullptr;
+    if (!target) { logf("hook NtCreateThreadEx: target not found"); return false; }
+    if (MH_CreateHook(target, (void*)hk_ncte, (void**)&o_ncte) != MH_OK) {
+        logf("hook NtCreateThreadEx: MH_CreateHook failed");
+        return false;
+    }
+    MH_STATUS se = MH_EnableHook(target);
+    if (se != MH_OK) {
+        logf("hook NtCreateThreadEx: MH_EnableHook failed (%d)", (int)se);
+        return false;
+    }
+    g_ncte_hook_installed = true;
+    logf("NtCreateThreadEx hook installed");
+    return true;
+}
+
+void set_plugin_thread_created_callback(PluginThreadCreatedFn fn) { g_plugin_thread_cb = fn; }
+void set_plugin_thread_suspend_hook(bool enable) { g_plugin_thread_suspend.store(enable); }
+void set_plugin_thread_max_hold(int max_hold) { g_plugin_thread_max_hold.store(max_hold); }
+long long plugin_thread_created_count() { return g_threads_created.load(std::memory_order_relaxed); }
 
 void install_verify_fake() {
     static bool done = false;
@@ -703,7 +766,8 @@ void install_verify_fake() {
     // the ntdll/kernelbase functions it also uses, and stop building param_enc.
     // Minimal mode is for the heap/freeze capture (no hardware breakpoint, so
     // debug-register masking is not needed).
-    bool minimal = std::getenv("BBL_MINIMAL_HOOKS") != nullptr;
+    const char* mv = std::getenv("BBL_MINIMAL_HOOKS");
+    bool minimal = (mv && mv[0] && std::strcmp(mv, "0") != 0);
     if (minimal) logf("install: MINIMAL hook set (context/debug-register and CNG hooks skipped)");
 
     // Debug-register masking hooks on the real GetThreadContext/SetThreadContext.
@@ -712,12 +776,18 @@ void install_verify_fake() {
         create((void*)GetProcAddress(kb, "GetThreadContext"), (void*)hk_gtc, (void**)&o_gtc, "GetThreadContext");
         create((void*)GetProcAddress(kb, "SetThreadContext"), (void*)hk_stc, (void**)&o_stc, "SetThreadContext");
     }
-    HMODULE nt = minimal ? nullptr : GetModuleHandleW(L"ntdll.dll");
+    HMODULE nt = GetModuleHandleW(L"ntdll.dll");
     if (nt) {
-        create((void*)GetProcAddress(nt, "NtCreateThreadEx"), (void*)hk_ncte, (void**)&o_ncte, "NtCreateThreadEx");
-        create((void*)GetProcAddress(nt, "NtGetContextThread"), (void*)hk_ntgct, (void**)&o_ntgct, "NtGetContextThread");
-        create((void*)GetProcAddress(nt, "NtSetContextThread"), (void*)hk_ntsct, (void**)&o_ntsct, "NtSetContextThread");
-        create((void*)GetProcAddress(nt, "NtQueryInformationProcess"), (void*)hk_ntqip, (void**)&o_ntqip, "NtQueryInformationProcess");
+        // Installed from startup so signing workers created during plugin
+        // initialization or warm-up are not missed; it stays passive until the
+        // capture enables the worker callback.
+        if (create((void*)GetProcAddress(nt, "NtCreateThreadEx"), (void*)hk_ncte, (void**)&o_ncte, "NtCreateThreadEx"))
+            g_ncte_hook_installed = true;
+        if (!minimal) {
+            create((void*)GetProcAddress(nt, "NtGetContextThread"), (void*)hk_ntgct, (void**)&o_ntgct, "NtGetContextThread");
+            create((void*)GetProcAddress(nt, "NtSetContextThread"), (void*)hk_ntsct, (void**)&o_ntsct, "NtSetContextThread");
+            create((void*)GetProcAddress(nt, "NtQueryInformationProcess"), (void*)hk_ntqip, (void**)&o_ntqip, "NtQueryInformationProcess");
+        }
     }
 
     // Debugger-presence queries: IsDebuggerPresent / CheckRemoteDebuggerPresent

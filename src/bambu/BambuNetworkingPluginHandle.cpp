@@ -385,6 +385,8 @@ struct BambuNetworkingPluginHandle::Impl {
 
     std::atomic<bool> local_connected{false};
 
+    std::atomic<unsigned> device_cert_installed_count{0};
+
 
     std::atomic<bool> ready_override{false};
 
@@ -521,9 +523,15 @@ struct BambuNetworkingPluginHandle::Impl {
                 // is ready for SIGNED privileged commands. Log the control
                 // strings so the host can gate signing on them.
                 if (msg.size() < 64 && msg.find('{') == std::string::npos) {
-                    std::fprintf(stderr, "[plugin-msg] control dev=%s msg='%s'\n",
-                                 dev_id.c_str(), msg.c_str());
-                    std::fflush(stderr);
+                    static std::atomic<unsigned> unsigned_logs{0};
+                    bool repeated_unsigned = (msg == "unsigned_studio");
+                    if (!repeated_unsigned || unsigned_logs.fetch_add(1, std::memory_order_relaxed) < 4) {
+                        std::fprintf(stderr, "[plugin-msg] control dev=%s msg='%s'\n",
+                                     dev_id.c_str(), msg.c_str());
+                        std::fflush(stderr);
+                    }
+                    if (msg == "device_cert_installed")
+                        self->m_impl->device_cert_installed_count.fetch_add(1, std::memory_order_relaxed);
                 }
 #if defined(_WIN32)
                 // One-shot: the first time the 'unsigned_studio' message arrives,
@@ -1233,6 +1241,10 @@ int BambuNetworkingPluginHandle::start_cloud_print(const CloudUploadParams& para
     };
     auto wait_fn = [](int, std::string) -> bool { return true; };
     return m_impl->start_print(m_impl->agent, std::move(pp), update_fn, cancel_fn, wait_fn);
+}
+
+unsigned BambuNetworkingPluginHandle::device_cert_installed_count() const {
+    return m_impl ? m_impl->device_cert_installed_count.load(std::memory_order_relaxed) : 0;
 }
 
 bool BambuNetworkingPluginHandle::is_local_connected() const {

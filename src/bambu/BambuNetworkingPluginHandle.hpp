@@ -197,6 +197,9 @@ public:
 
     virtual bool is_local_connected() const;
 
+    // Number of device_cert_installed control events observed from the plugin.
+    virtual unsigned device_cert_installed_count() const;
+
     virtual void register_local_message_receiver  (const std::string& dev_id,
                                                    MessageReceiver    cb);
     virtual void unregister_local_message_receiver(const std::string& dev_id);

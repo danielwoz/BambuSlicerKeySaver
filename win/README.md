@@ -12,10 +12,12 @@ plugin's AES configuration- and log-file keys.
   `vendored/BigIntModExp.cpp`). No third-party dependencies.
 - **`core_selftest.exe`** — round-trips a synthetic RSA-2048 key through the
   reconstruction path and asserts the recovered `p, q, d, N` match.
-- **`bambu_host.exe`** — loads the plugin, drives it through a signing operation
-  against a local stand-in broker, recovers the private key from the signing
-  arithmetic, and validates it (`p·q == N`, `e·d ≡ 1`, and against known public
-  signatures). Also hosts the AES config/log-key helpers.
+- **`bambu_slicer_key_saver.exe`** — loads the plugin, drives it through a
+  signing operation against a local stand-in broker, recovers the private key
+  from the signing workers' exponentiation shares, and validates it
+  (`p·q == N`, `e·d ≡ 1`). A bare launch opens the GUI and runs the full
+  auto-capture; CLI flags select individual modes below. Also hosts the AES
+  config/log-key helpers.
 - **`declog.exe`** — standalone AES-128-ECB decoder for the plugin's numeric
   `debug_network_*.log.enc` files.
 - **`app_key_selftest.exe`** — offline round-trip for the raw-buffer factor
@@ -44,22 +46,41 @@ Verify the core first:
 win/build/core_selftest.exe        # prints "[selftest] PASS", exit 0
 ```
 
-Recover and validate the plugin's signing key end to end (downloads the target
-plugin build, runs the capture, and self-validates):
+Run the GUI (bare launch) or the console auto-capture supervisor to recover all
+artifacts end to end. It uses the installed BambuStudio profile
+(`%APPDATA%\BambuStudio`) and the installed network plugin when present:
 
 ```sh
-win/build/bambu_host.exe --auto
+win/build/bambu_slicer_key_saver.exe
+win/build/bambu_slicer_key_saver.exe --auto-capture
 ```
+
+The printer-free slicer RSA capture (`--exp-capture`) runs the plugin's signing
+workers in-process, reconstructs the ten exponent shares, factors the modulus,
+and writes `slicer_key.pem`, `slicer_pubkey.pem`, and `live_key.txt`:
+
+```sh
+win/build/bambu_slicer_key_saver.exe --exp-capture --dev-id <printer-serial> \
+  --cert-dir resources\cert --work-dir <work> --out <work>\live_key.txt
+```
+
+`--exp-capture` requires a BambuStudio profile initialized by its setup wizard
+(installed plugin + `certs/app_cert.pem`/`certs/app_crl.pem`) so the plugin
+completes its startup certificate validation. The host stages the needed
+profile files and certificate files from `%APPDATA%\BambuStudio` into the
+work directory automatically.
 
 Other modes:
 
 | Command | Purpose |
 |---|---|
-| `bambu_host --from-disk` | Re-read and re-validate a **previously extracted** key cached at `%APPDATA%\BambuStudio\slicer_key.pem`. This reuses a prior capture's result — it is not a fresh extraction, and the file is not provisioned by BambuStudio. |
-| `bambu_host --capture-selftest` | Offline reconstruction self-test (no plugin). |
-| `bambu_host --fetch-plugin --plugin-version <v>` | Download a plugin build into the local cache. |
-| `bambu_host --find-config-key` | Recover the AES-128 key that decrypts `BambuNetworkEngine.conf`. |
-| `bambu_host --find-log-key` | Recover the AES-128 key that decrypts the plugin's `debug_network_*.log.enc`. |
+| `bambu_slicer_key_saver.exe --from-disk` | Re-read and re-validate a **previously extracted** key cached at `%APPDATA%\BambuStudio\slicer_key.pem`. This reuses a prior capture's result — it is not a fresh extraction, and the file is not provisioned by BambuStudio. |
+| `bambu_slicer_key_saver.exe --capture-selftest` | Offline reconstruction self-test (no plugin). |
+| `bambu_slicer_key_saver.exe --fetch-plugin --plugin-version <v>` | Download a plugin build into the local cache. |
+| `bambu_slicer_key_saver.exe --exp-capture ...` | Printer-free in-process exponent-share capture (see above). |
+| `bambu_slicer_key_saver.exe --app-cert-file <pem>` | Supply a public app certificate PEM for `--exp-capture` when the plugin profile does not publish one. |
+| `bambu_slicer_key_saver.exe --find-config-key` | Recover the AES-128 key that decrypts `BambuNetworkEngine.conf`. |
+| `bambu_slicer_key_saver.exe --find-log-key` | Recover the AES-128 key that decrypts the plugin's `debug_network_*.log.enc`. |
 | `declog <in.log.enc> <out.txt>` | Decode a plugin debug log with a known key. |
 
 Recovered key material and decrypted configuration are never written to the

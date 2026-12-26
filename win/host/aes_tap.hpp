@@ -1,4 +1,5 @@
 #pragma once
+#include <cstdint>
 // aes_tap — capture the AES key(s) the plugin expands, to recover the get_app_cert
 // session key K (which is OpenSSL-DRBG-generated, so NOT visible via BCryptGenRandom).
 //
@@ -16,4 +17,6 @@ namespace bbl {
 void start_aes_tap();   // scan + arm DR breakpoints on aeskeygenassist sites
 void stop_aes_tap();
 long long aes_tap_hits();
+void aes_tap_set_dwatch(uint64_t dwatch_addr);
+void aes_tap_set_dctx(uint64_t ctx_addr);
 }

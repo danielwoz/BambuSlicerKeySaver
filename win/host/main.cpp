@@ -43,6 +43,7 @@
 #include "host/death_diag.hpp"
 #include "host/dump_regions.hpp"
 #include "host/lan_discover.hpp"
+#include "host/expshare.hpp"
 #include "bambu_config.h"
 #include "output.h"
 #include "reconstruct.h"
@@ -60,7 +61,9 @@ namespace bbl { std::string scan_app_identity(); }
 // In-process fake-printer broker (win/broker/fake_broker2.cpp), folded into the
 // host so it ships as a single binary. Declared at global scope so the anon-
 // namespace helpers below bind to the real (external-linkage) definitions.
-namespace bbl_broker { int serve(unsigned short port, const char* dev_id, const char* cert_out, const char* key_out); void stop(); }
+namespace bbl_broker { int serve(unsigned short port, const char* dev_id, const char* cert_out, const char* key_out); void stop();
+                      void set_printer_cert_pem(const std::string& pem); std::string app_cert_pem();
+                      std::string printer_ca_pem(); }
 namespace bbl { int decode_appcert_blob(const char* blob_arg, const char* encappkey_arg,
                                          const char* keys_log, const char* key_hex,
                                          const char* dump_path, int step,
@@ -334,6 +337,23 @@ void trigger_fn(void* p) {
     int rc = s->h->send_message_to_printer(s->dev, buf, 1);
     if ((seq % 30) == 0)
         std::fprintf(stderr, "[host] trigger ams_filament_setting seq=%lu send rc=%d\n", seq, rc);
+}
+
+// Send only the signed print command. install_device_cert is called once at
+// setup: calling it before every command makes the plugin re-request the device
+// certificate, which clears its verified state when the fake broker sends
+// cert_report only once.
+void trigger_sign_only(void* p) {
+    auto* s = static_cast<SignCtx*>(p);
+    static unsigned long seq = 110000;
+    char buf[512];
+    std::snprintf(buf, sizeof(buf),
+        "{\"print\":{\"command\":\"ams_filament_setting\",\"sequence_id\":\"%lu\","
+        "\"ams_id\":0,\"slot_id\":0,\"tray_id\":0,\"tray_info_idx\":\"GFL96\","
+        "\"setting_id\":\"PFB67E5CD6E2C7C7B5\",\"tray_color\":\"%s\","
+        "\"nozzle_temp_min\":190,\"nozzle_temp_max\":240,\"tray_type\":\"PLA\"}}",
+        seq++, (seq & 1) ? "FF00FFAA" : "0000FFAA");
+    (void)s->h->send_message_to_printer(s->dev, buf, 1);
 }
 
 // Case-insensitive substring search.
@@ -1031,16 +1051,18 @@ int run_auto_capture(int argc, char** argv, const std::string& ed, const Capture
             std::string cmd = self_q + plug_q
                 + (dev_pf.empty() ? std::string() : (" --dev-id " + dev_pf))
                 + " --cert-dir \"" + cert + "\" --work-dir \"" + work + "\" --out \"" + out + "\""
-                + (have_diag ? (" --diag-known \"" + diag + "\"") : std::string())
-                + " --cloud-settle 4 --scan-passes 60 --scan-budget-ms 2000 --sign-sleep-ms 1 --flip-known";
+                + " --exp-secs 300 --exp-capture";
             { char sb[128]; std::snprintf(sb, sizeof sb,
                 "Capturing slicer RSA key without a printer (attempt %d/%d)…", i, max_runs);
               ui_status(sb); }
-            std::fprintf(stderr, "[auto-capture] (4/4) printer-free flip-gate attempt %d/%d\n", i, max_runs);
-            run_worker(cmd, work, work + "\\cap.err", 200000, out);
+            std::fprintf(stderr, "[auto-capture] (4/4) printer-free exponent-share attempt %d/%d\n", i, max_runs);
+            run_worker(cmd, work, work + "\\cap.err", 420000, out);
             if (exists(out)) {
                 CopyFileA(out.c_str(), out_final.c_str(), FALSE);
                 CopyFileA(out.c_str(), (res + "\\slicer_key.txt").c_str(), FALSE);
+                CopyFileA((work + "\\slicer_key.pem").c_str(), (res + "\\slicer_key.pem").c_str(), FALSE);
+                CopyFileA((work + "\\slicer_pubkey.pem").c_str(), (res + "\\slicer_pubkey.pem").c_str(), FALSE);
+                CopyFileA((work + "\\slicer_key.pem").c_str(), (work.substr(0, work.find_last_of("\\")) + "\\slicer_key.pem").c_str(), FALSE);
                 ok_slicer = true;
                 std::fprintf(stderr, "[auto-capture] *** SLICER KEY CAPTURED (printer-free) -> %s ***\n",
                              out_final.c_str());
@@ -1293,6 +1315,7 @@ int run_capture_with_ui(const CaptureUI* ui) {
 }
 
 int main(int argc, char** argv) {
+    std::setvbuf(stderr, nullptr, _IONBF, 0);
     // Bare launch (double-click, no arguments) -> the friendly GUI, which runs the
     // full auto-capture and shows a spinner + a per-key success line, hiding the
     // console log. Any argument (a mode flag, or a spawned worker) uses the CLI.
@@ -1465,6 +1488,7 @@ int main(int argc, char** argv) {
     //    repo at resources/cert/ (same file the Linux tool uses).
     std::string cert_arg = arg_value(argc, argv, "--cert-dir", "");
     std::string cert_src;
+    std::string upstream_printer_bundle;
     if (!cert_arg.empty() && exists(cert_arg + "\\slicer_base64.cer"))
         cert_src = cert_arg + "\\slicer_base64.cer";
     if (cert_src.empty()) cert_src = find_up(ed, "resources\\cert\\slicer_base64.cer", 6);
@@ -1477,6 +1501,26 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "[host] cannot find slicer_base64.cer (bundle it in resources/cert)\n");
         return 2;
     }
+    std::string cert_dir;
+    {
+        size_t slash = cert_src.find_last_of("\\/");
+        cert_dir = (slash == std::string::npos) ? std::string(".") : cert_src.substr(0, slash);
+        std::string bundle_path = cert_dir + "\\printer.cer";
+        if (exists(bundle_path)) {
+            FILE* f = std::fopen(bundle_path.c_str(), "rb");
+            if (f) { char b[8192]; size_t n; while ((n = std::fread(b, 1, sizeof b, f)) > 0) upstream_printer_bundle.append(b, n); std::fclose(f); }
+        }
+        std::string leaf_path = cert_dir + "\\printer_leaf.cer";
+        if (exists(leaf_path)) {
+            std::string pem;
+            FILE* f = std::fopen(leaf_path.c_str(), "rb");
+            if (f) { char b[8192]; size_t n; while ((n = std::fread(b, 1, sizeof b, f)) > 0) pem.append(b, n); std::fclose(f); }
+            if (!pem.empty()) {
+                bbl_broker::set_printer_cert_pem(pem);
+                std::fprintf(stderr, "[host] cert_report printer certificate: %s\n", leaf_path.c_str());
+            }
+        }
+    }
 
     // 3. The fake-printer broker is compiled into this binary and started
     //    in-process below (start_broker) -- there is no external fake_broker2.exe
@@ -1484,6 +1528,9 @@ int main(int argc, char** argv) {
     (void)arg_value(argc, argv, "--broker", "");
 
     // 4. Satisfy the plugin's host verification so this host may load it.
+    // The full hook set masks debug registers while the verdict-flip
+    // breakpoints are active; its startup thread-creation hook stays passive
+    // until capture begins.
     std::fprintf(stderr, "[host] installing host-verification shim...\n");
     bbl::install_verify_fake();
 
@@ -1550,6 +1597,13 @@ int main(int argc, char** argv) {
         broker_up = true;
         for (int i = 0; i < 80 && !exists(printer_cer); ++i)
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        if (exists(printer_cer)) {
+            std::string bundle = bbl_broker::printer_ca_pem() + "\n" + upstream_printer_bundle;
+            FILE* pf = std::fopen(printer_cer.c_str(), "wb");
+            if (pf) { std::fwrite(bundle.data(), 1, bundle.size(), pf); std::fclose(pf);
+                      std::fprintf(stderr, "[host] printer trust bundle written (%zu bytes): %s\n",
+                                   bundle.size(), printer_cer.c_str()); }
+        }
     } else if (printer_ip) {
         // Real printer: the plugin verifies the printer's TLS leaf against
         // printer.cer (a device-CA bundle). Supply a CA that validates it:
@@ -1589,12 +1643,22 @@ int main(int argc, char** argv) {
     //     the RSA-CRT signing path (so the capture breakpoint never fires).
     //     We copy FROM the real dir so we never write to it. --no-stage disables.
     if (!has_flag(argc, argv, "--no-stage")) {
+        CreateDirectoryA(work, nullptr);
         const char* appdata = std::getenv("APPDATA");
         std::string real = appdata ? std::string(appdata) + "\\BambuStudio" : "";
         std::string cfgd = arg_value(argc, argv, "--config-dir", real.c_str());
         const char* files[] = { "slicer_key.pem", "slicer_cert_id.txt",
-                                "BambuNetworkEngine.conf", "slicer_base64.cer" };
+                                "BambuNetworkEngine.conf", "slicer_base64.cer",
+                                "BambuStudio.conf" };
         for (const char* f : files) {
+            std::string src = cfgd + "\\" + f, dst = std::string(work) + "\\" + f;
+            if (exists(src) && CopyFileA(src.c_str(), dst.c_str(), FALSE))
+                std::fprintf(stderr, "[host] staged %s -> config_dir\n", f);
+        }
+        std::string certs_dst = std::string(work) + "\\certs";
+        CreateDirectoryA(certs_dst.c_str(), nullptr);
+        const char* cert_files[] = { "certs\\app_cert.pem", "certs\\app_crl.pem" };
+        for (const char* f : cert_files) {
             std::string src = cfgd + "\\" + f, dst = std::string(work) + "\\" + f;
             if (exists(src) && CopyFileA(src.c_str(), dst.c_str(), FALSE))
                 std::fprintf(stderr, "[host] staged %s -> config_dir\n", f);
@@ -1691,7 +1755,7 @@ int main(int argc, char** argv) {
     //     printer's MQTT serial to search for; falls back to
     //     --dev-id. Always run so the extraction log records the status; with
     //     --print-info as the sole action, print + exit.
-    {
+    if (!has_flag(argc, argv, "--exp-probe") && !has_flag(argc, argv, "--exp-capture")) {
         const char* serial = arg_value(argc, argv, "--dev-serial", dev_id);
         PrintInfoResult pi = probe_print_info(handle, serial ? serial : "");
         std::fprintf(stderr,
@@ -1734,6 +1798,84 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "[host] is_local_connected=%d\n", (int)handle.is_local_connected());
     }
     handle.set_user_selected_machine(dev_id);
+    if (has_flag(argc, argv, "--exp-probe") || has_flag(argc, argv, "--exp-capture")) {
+        SignCtx pctx{ &handle, dev_id };
+        int secs = std::atoi(arg_value(argc, argv, "--probe-secs", "10"));
+        pctx.h->set_user_selected_machine(pctx.dev);
+        {
+            // Wait for the plugin's device-certificate confirmation before
+            // driving commands, and retry the install if the local broker
+            // response was not accepted (otherwise signing never starts).
+            bool installed = false;
+            for (int attempt = 0; attempt < 4 && !installed; ++attempt) {
+                unsigned before = pctx.h->device_cert_installed_count();
+                pctx.h->install_device_cert(pctx.dev, false);
+                for (int i = 0; i < 120; ++i) {
+                    if (pctx.h->device_cert_installed_count() > before) { installed = true; break; }
+                    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                }
+                if (!installed)
+                    std::fprintf(stderr, "[host] device cert install attempt %d not confirmed, retrying\n", attempt + 1);
+            }
+            std::fprintf(stderr, "[host] device_cert_installed=%d (attempts done)\n", (int)installed);
+        }
+        for (int i = 0; i < 300 && !Slic3r::bambu::g_unsigned_studio_captured; ++i)
+            trigger_sign_only(&pctx);
+        auto& fr = Slic3r::bambu::g_unsigned_studio_plugin_frames;
+        int armed = bbl::arm_flip_from_frames(fr);
+        std::string acert = bbl_broker::app_cert_pem();
+        for (int i = 0; i < 100 && acert.empty(); ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            acert = bbl_broker::app_cert_pem();
+        }
+        if (acert.empty()) {
+            // Keep the signing drive warm while the plugin completes its async
+            // app-certificate exchange with the broker.
+            for (int i = 0; i < 20 && acert.empty(); ++i) {
+                trigger_sign_only(&pctx);
+                std::this_thread::sleep_for(std::chrono::milliseconds(200));
+                acert = bbl_broker::app_cert_pem();
+            }
+        }
+        if (has_flag(argc, argv, "--exp-capture")) {
+            if (acert.empty()) {
+                const char* af = arg_value(argc, argv, "--app-cert-file", "");
+                if (!af || !af[0]) af = std::getenv("BBL_APP_CERT_PEM_FILE");
+                if (af && af[0]) {
+                    FILE* cf = std::fopen(af, "rb");
+                    if (cf) {
+                        char b[8192]; size_t n;
+                        while ((n = std::fread(b, 1, sizeof b, cf)) > 0) acert.append(b, n);
+                        std::fclose(cf);
+                        std::fprintf(stderr, "[exp-capture] app certificate loaded from file %s (%zu bytes)\n",
+                                     af, acert.size());
+                    }
+                }
+            }
+            int cap_secs = std::atoi(arg_value(argc, argv, "--exp-secs",
+                                               arg_value(argc, argv, "--probe-secs", "300")));
+            std::fprintf(stderr, "[exp-capture] armed=%d app_cert=%zu bytes secs=%d\n",
+                         armed, acert.size(), cap_secs);
+            auto r = bbl::capture_exp_shares_and_recover(
+                acert, [&]() { trigger_sign_only(&pctx); }, cap_secs, out);
+            std::fprintf(stderr, "[exp-capture] %s chains=%d detail=%s out=%s\n",
+                         r.ok ? "SUCCESS" : "FAILED", r.chains, r.detail.c_str(), out);
+            std::fflush(stderr);
+            std::fflush(stdout);
+            // The capture's trigger thread can still be inside a blocking plugin
+            // send call; terminate the process directly once the key is written
+            // rather than waiting for broker/plugin teardown to drain.
+            TerminateProcess(GetCurrentProcess(), r.ok ? 0u : 1u);
+            return r.ok ? 0 : 1;
+        }
+        std::fprintf(stderr, "[exp-probe] armed=%d app_cert=%zu bytes\n", armed, acert.size());
+        bbl::probe_thread_stacks(acert, [&]() { trigger_sign_only(&pctx); }, secs);
+        std::fprintf(stderr, "[exp-probe] done hits=%lld app_cert=%zu\n",
+                     bbl::verdict_flip_hits(), bbl_broker::app_cert_pem().size());
+        bbl::disarm_verdict_flip();
+        if (broker_up) stop_broker();
+        return 0;
+    }
     // Bring up the cloud MQTT session exactly as BambuStudio does when its
     // window becomes active: connect_server (done in init) -> start_subscribe
     // ("app") -> add_subscribe(dev_list). WITHOUT start_subscribe("app") the

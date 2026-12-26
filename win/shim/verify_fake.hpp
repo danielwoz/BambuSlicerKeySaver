@@ -18,4 +18,16 @@ namespace bbl {
 
 void install_verify_fake();
 
+// Optional diagnostic callback invoked from the NtCreateThreadEx hook for
+// threads created by the plugin. When set, the hook creates plugin threads
+// suspended so the callback can inspect them before resuming.
+using PluginThreadCreatedFn = void (*)(void* hThread, unsigned long tid);
+// Install the NtCreateThreadEx hook on demand (for minimal hook sets where it
+// is not installed during plugin startup). Idempotent.
+bool install_thread_creation_hook();
+void set_plugin_thread_created_callback(PluginThreadCreatedFn fn);
+void set_plugin_thread_suspend_hook(bool enable);
+void set_plugin_thread_max_hold(int max_hold);
+long long plugin_thread_created_count();
+
 }  // namespace bbl

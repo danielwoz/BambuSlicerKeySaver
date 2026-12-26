@@ -18,6 +18,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -46,6 +47,11 @@ std::atomic<bool>     g_ct_all{false};   // BBL_AES_CT_ALL=1 -> try ct-grab on e
 // it, we snapshot the faulting thread's stack + every GP-register target -- R's live
 // AES key schedule is in there -- so the plaintext key is never needed offline.
 std::atomic<uint64_t> g_dwatch{0};       // ct address to watch (0 = none)
+std::atomic<uint64_t> g_dctx{0};         // optional secondary memory window captured on each hit
+std::atomic<uint64_t> g_retarget_rip{0};
+std::atomic<uint64_t> g_retarget_off{0};
+std::atomic<bool>     g_retargeted{false};
+std::atomic<bool>     g_ctx_once_done{false};
 std::atomic<bool>     g_dwatch_scan{false};
 std::atomic<bool>     g_b64watch{false};   // watch the base64 key STRING (localizes the decode reader) instead of the blob
 std::atomic<int>      g_dwatch_hits{0};
@@ -83,7 +89,9 @@ void ctx_program(CONTEXT* c) {
     for (int k=0;k<3;++k) if (v[k]) dr7 |= (1ULL << (k*2));   // Dr0-2: exec, 1 byte
     if (dw) {
         dr7 |= (1ULL << 6);        // L3
-        dr7 |= (3ULL << 28);       // RW3 = 11 (read/write)
+        bool wronly = false;
+        if (const char* e = std::getenv("BBL_AES_DWATCH_WRITE_ONLY"); e && e[0]) wronly = (e[0] == '1');
+        dr7 |= (wronly ? 1ULL : 3ULL) << 28; // RW3 = write-only or read/write
         dr7 |= (2ULL << 30);       // LEN3 = 10 (8 bytes)
     } else if (v[3]) {
         dr7 |= (1ULL << 6);        // Dr3: exec, 1 byte
@@ -133,13 +141,21 @@ uint32_t              g_r = 0;
 // the drain thread writes it out for an offline GCM scan.
 struct DCap {
     volatile LONG ready;
+    uint32_t tid;
     uint64_t rip, gpr[16];                 // rax,rcx,rdx,rbx,rsp,rbp,rsi,rdi,r8..r15
-    uint8_t  stack[4096]; uint8_t stk_ok;
+    uint64_t exc_info0, exc_info1;
+    uint8_t  pre[32]; uint8_t pre_ok;
+    uint8_t  insn[16]; uint8_t insn_ok;
+    uint8_t  stack[20480]; uint8_t stk_ok;
     uint8_t  pm[16][256];  uint8_t pm_ok[16];
+    uint8_t  ctx[4096]; uint8_t ctx_ok;
+    uint8_t  dwmem[256]; uint8_t dwmem_ok;
 };
-DCap                  g_dring[16];
+DCap                  g_dring[2048];
 std::atomic<uint32_t> g_dw_w{0};
 uint32_t              g_dw_r = 0;
+
+static bool rip_in_list(const char* list, uint64_t rel);
 
 // SEH-guarded copy (bad pointers just fail). POD-only so __try is legal.
 bool safe_read(void* dst, const void* src, size_t n) {
@@ -154,17 +170,58 @@ LONG CALLBACK aes_veh(EXCEPTION_POINTERS* ep) {
     // Data-watch hit: Dr6 bit 3 set and Dr3 is our data BP (not an exec slot).
     uint64_t dw = g_dwatch.load(std::memory_order_relaxed);
     if (dw && (c->Dr6 & (1ULL << 3))) {
-        uint32_t i = g_dw_w.fetch_add(1, std::memory_order_relaxed) % 16;
+        uint64_t hit_rel = (g_base && c->Rip >= g_base) ? c->Rip - g_base : 0;
+        const char* dwf = std::getenv("BBL_AES_DWATCH_RIPS");
+        if (dwf && dwf[0] && !rip_in_list(dwf, hit_rel)) {
+            c->Dr6 = 0;
+            c->EFlags |= 0x10000;
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
+        uint32_t i = g_dw_w.fetch_add(1, std::memory_order_relaxed) % 2048;
         DCap& d = g_dring[i];
+        d.tid = GetCurrentThreadId();
         d.rip = c->Rip;
+        d.exc_info0 = ep->ExceptionRecord->ExceptionInformation[0];
+        d.exc_info1 = ep->ExceptionRecord->ExceptionInformation[1];
+        d.pre_ok = (c->Rip >= 16) ? (safe_read(d.pre, (void*)(uintptr_t)(c->Rip - 16), sizeof d.pre) ? 1 : 0) : 0;
+        d.insn_ok = safe_read(d.insn, (void*)c->Rip, sizeof d.insn) ? 1 : 0;
         uint64_t g[16] = { c->Rax,c->Rcx,c->Rdx,c->Rbx,c->Rsp,c->Rbp,c->Rsi,c->Rdi,
                            c->R8,c->R9,c->R10,c->R11,c->R12,c->R13,c->R14,c->R15 };
         for (int j=0;j<16;++j) d.gpr[j]=g[j];
-        d.stk_ok = safe_read(d.stack, (void*)(c->Rsp>0x100?c->Rsp-0x100:c->Rsp), sizeof d.stack) ? 1 : 0;
+        {
+            uint64_t sa = c->Rsp > 0x100 ? c->Rsp - 0x100 : c->Rsp;
+            std::memset(d.stack, 0, sizeof d.stack);
+            d.stk_ok = 0;
+            size_t off = 0;
+            while (off < sizeof d.stack) {
+                uint64_t va = sa + off;
+                size_t to_page = 4096 - (size_t)(va & 4095);
+                size_t chunk = std::min<size_t>(to_page, sizeof d.stack - off);
+                if (!safe_read(d.stack + off, (void*)(uintptr_t)va, chunk)) break;
+                d.stk_ok = 1;
+                off += chunk;
+            }
+        }
         for (int j=0;j<16;++j)
             d.pm_ok[j] = (g[j] && safe_read(d.pm[j], (void*)g[j], 256)) ? 1 : 0;
+        uint64_t ca = g_dctx.load(std::memory_order_relaxed);
+        d.ctx_ok = (ca && safe_read(d.ctx, (void*)ca, sizeof d.ctx)) ? 1 : 0;
+        d.dwmem_ok = (dw && safe_read(d.dwmem, (void*)dw, sizeof d.dwmem)) ? 1 : 0;
         _WriteBarrier(); d.ready = 1;
         g_dwatch_hits.fetch_add(1);
+        uint64_t rr = g_retarget_rip.load(std::memory_order_relaxed);
+        if (rr && !g_retargeted.load(std::memory_order_relaxed)) {
+            uint64_t rel = (g_base && c->Rip >= g_base) ? c->Rip - g_base : 0;
+            if (rel == rr) {
+                uint64_t na = c->Rsp + g_retarget_off.load(std::memory_order_relaxed);
+                g_dwatch.store(na, std::memory_order_relaxed);
+                g_retargeted.store(true, std::memory_order_relaxed);
+                std::fprintf(stderr, "[aes-tap] DWATCH retarget -> 0x%llx (rsp=0x%llx off=0x%llx)\n",
+                             (unsigned long long)na, (unsigned long long)c->Rsp,
+                             (unsigned long long)g_retarget_off.load(std::memory_order_relaxed));
+                ctx_program(c);
+            }
+        }
         c->Dr6 = 0;
         c->EFlags |= 0x10000;   // RF: re-run the trapped access once without re-trapping
         return EXCEPTION_CONTINUE_EXECUTION;
@@ -444,6 +501,22 @@ uint64_t scan_for_b64() {
     return 0;
 }
 
+static bool rip_in_list(const char* list, uint64_t rel) {
+    if (!list) return true;
+    char hexbuf[32];
+    std::snprintf(hexbuf, sizeof hexbuf, "%llx", (unsigned long long)rel);
+    std::string l(list);
+    size_t pos = 0;
+    while (pos <= l.size()) {
+        size_t comma = l.find(',', pos);
+        std::string tok = l.substr(pos, comma == std::string::npos ? std::string::npos : comma - pos);
+        if (!tok.empty() && tok == hexbuf) return true;
+        if (comma == std::string::npos) break;
+        pos = comma + 1;
+    }
+    return false;
+}
+
 void drain_dcap() {
     static FILE* df=nullptr;
     if (!df) {
@@ -452,16 +525,54 @@ void drain_dcap() {
     }
     uint32_t w=g_dw_w.load(std::memory_order_acquire);
     while (g_dw_r!=w) {
-        DCap& d=g_dring[g_dw_r%16];
+        DCap& d=g_dring[g_dw_r%2048];
         if (d.ready!=1) break;
+        uint64_t hit_rel = (g_base && d.rip >= g_base) ? d.rip - g_base : 0;
+        const char* log_filter = std::getenv("BBL_AES_LOG_RIPS");
+        if (log_filter) {
+            if (!rip_in_list(log_filter, hit_rel)) { d.ready=0; ++g_dw_r; continue; }
+        }
+        if (std::getenv("BBL_AES_LOG_AFTER_RETARGET") && !g_retargeted.load(std::memory_order_relaxed)) {
+            d.ready=0; ++g_dw_r; continue;
+        }
         char site[48];
-        std::fprintf(df,"=== DWATCH hit rip=%s ===\n", rva(d.rip,site,sizeof site));
+        std::fprintf(df,"=== DWATCH hit tid=%lu rip=%s info0=%llu info1=0x%llx ===\n", (unsigned long)d.tid, rva(d.rip,site,sizeof site),
+                     (unsigned long long)d.exc_info0, (unsigned long long)d.exc_info1);
+        if (d.pre_ok) { char ph[96]; hexcat(ph,d.pre,sizeof d.pre); std::fprintf(df,"pre=%s\n",ph); }
+        if (d.insn_ok) { char ih[64]; hexcat(ih,d.insn,sizeof d.insn); std::fprintf(df,"insn=%s\n",ih); }
         static const char* gn[16]={"rax","rcx","rdx","rbx","rsp","rbp","rsi","rdi","r8","r9","r10","r11","r12","r13","r14","r15"};
         for (int j=0;j<16;++j) std::fprintf(df,"%s=0x%llx ",gn[j],(unsigned long long)d.gpr[j]);
         std::fprintf(df,"\n");
-        char h[9000];
-        if (d.stk_ok){ hexcat(h,d.stack,sizeof d.stack); std::fprintf(df,"stack=%s\n",h); }
-        for (int j=0;j<16;++j) if(d.pm_ok[j]){ hexcat(h,d.pm[j],256); std::fprintf(df,"[%s]=%s\n",gn[j],h); }
+        char h[50000];
+        bool full_stack = true;
+        const char* fsr = std::getenv("BBL_AES_FULLSTACK_RIPS");
+        if (fsr && fsr[0]) full_stack = rip_in_list(fsr, hit_rel);
+        if (d.stk_ok && full_stack) {
+            const char* sl = std::getenv("BBL_AES_STACK_SLICE");
+            if (sl && sl[0]) {
+                char* endp = nullptr;
+                unsigned long st_off = std::strtoul(sl, &endp, 0);
+                unsigned long st_len = (endp && *endp == ':') ? std::strtoul(endp + 1, nullptr, 0) : 256;
+                if (st_off < sizeof d.stack) {
+                    if (st_len > sizeof d.stack - st_off) st_len = sizeof d.stack - st_off;
+                    hexcat(h, d.stack + st_off, st_len);
+                    std::fprintf(df, "stack_off=0x%lx:%lu\nstack=%s\n", st_off, st_len, h);
+                }
+            } else {
+                hexcat(h,d.stack,sizeof d.stack); std::fprintf(df,"stack=%s\n",h);
+            }
+        }
+        bool no_pm = false;
+        if (const char* np = std::getenv("BBL_AES_NO_PM"); np && np[0]) no_pm = true;
+        if (!no_pm) for (int j=0;j<16;++j) if(d.pm_ok[j]){ hexcat(h,d.pm[j],256); std::fprintf(df,"[%s]=%s\n",gn[j],h); }
+        if (d.dwmem_ok) { hexcat(h,d.dwmem,sizeof d.dwmem); std::fprintf(df,"dwmem=%s\n",h); }
+        if (d.ctx_ok) {
+            bool once = std::getenv("BBL_AES_CTX_ONCE") != nullptr;
+            if (!once || !g_ctx_once_done.exchange(true, std::memory_order_relaxed)) {
+                hexcat(h,d.ctx,sizeof d.ctx);
+                std::fprintf(df,"ctx=%s\n",h);
+            }
+        }
         std::fflush(df);
         d.ready=0; ++g_dw_r;
     }
@@ -474,6 +585,16 @@ void start_aes_tap() {
     const char* p = std::getenv("BBL_AES_LOG"); if (!p||!p[0]) p="aes_tap.log";
     g_log = std::fopen(p,"a");
     if (!g_log) g_log = stderr;
+    if (const char* rr = std::getenv("BBL_AES_RETARGET_RIP")) {
+        if (rr[0]) {
+            g_retarget_rip.store(std::strtoull(rr, nullptr, 16));
+            const char* ro = std::getenv("BBL_AES_RETARGET_OFFSET");
+            uint64_t off = ro && ro[0] ? std::strtoull(ro, nullptr, 0) : 0;
+            g_retarget_off.store(off);
+            std::fprintf(stderr, "[aes-tap] retarget configured rip=0x%llx off=0x%llx\n",
+                         (unsigned long long)g_retarget_rip.load(), (unsigned long long)off);
+        }
+    }
     g_veh = AddVectoredExceptionHandler(1, aes_veh);
     g_run = true;
     int ms = 30; if (const char* e=std::getenv("BBL_REARM_MS")){int v=std::atoi(e); if(v>0) ms=v;}
@@ -532,7 +653,11 @@ void start_aes_tap() {
                           std::fprintf(g_log,"[aes] DWATCH armed on %s @%p\n", g_b64watch.load()?"b64-key-string":"blob ct", (void*)ct);
                           std::fflush(g_log); arm_all(); }
             }
-            if (g_decode_bp.load()) {
+            if (g_dwatch.load()) {
+                // Explicit data-watch address: arm Dr3 on every thread; no AES-site scan needed.
+                arm_all(); Sleep(ms);
+            }
+            else if (g_decode_bp.load()) {
                 // Decode-hook mode: don't run the AES-site scan (it clobbers g_slot[0]);
                 // just keep Dr0 = decode BP armed on all threads.
                 g_slot[0].store(g_decode_bp.load());
@@ -559,7 +684,7 @@ void start_aes_tap() {
                 drain_one(r); r.ready = 0; ++g_r;
             }
             drain_dcap();
-            Sleep(20);
+            Sleep(2);
         }
     });
     std::fprintf(stderr, "[aes-tap] started (plugin base=%p)\n", (void*)g_base);
@@ -575,5 +700,18 @@ void stop_aes_tap() {
 }
 
 long long aes_tap_hits() { return g_hits.load(); }
+
+void aes_tap_set_dwatch(uint64_t dwatch_addr) {
+    g_dwatch.store(dwatch_addr);
+    std::fprintf(stderr, "[aes-tap] DWATCH watch address set to 0x%llx\n",
+                 (unsigned long long)dwatch_addr);
+    std::fflush(stderr);
+}
+
+void aes_tap_set_dctx(uint64_t ctx_addr) {
+    g_dctx.store(ctx_addr);
+    std::fprintf(stderr, "[aes-tap] context window @0x%llx\n", (unsigned long long)ctx_addr);
+    std::fflush(stderr);
+}
 
 } // namespace bbl

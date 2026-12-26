@@ -81,6 +81,7 @@ if(WIN32)
     host/death_diag.cpp
     host/dump_regions.cpp
     host/lan_discover.cpp
+    host/expshare.cpp
     host/app_cert_fetch.cpp
     host/obn_http_winhttp.cpp
     host/gui.cpp

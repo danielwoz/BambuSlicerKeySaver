@@ -10,8 +10,7 @@ const VersionProfile PROFILES[] = {
     // suppresses the VMP sentinel so DR0 can be armed on all threads.
     // Dynamic discovery finds the accumulator after warmup (K-table absent
     // at 4s — VMP decodes lazily on first sign); VersionProfile offset used.
-    // Version profiles in order (02.04 -> 02.05 -> 02.06 -> 02.07).
-    // Add 02.08 when it is released.
+    // Version profiles in order (02.04 -> 02.09).
     {"02.04.00.84",  4474056,  4.0, 0},
     {"02.05.01.52",  4655128,  4.0, 0},
     {"02.05.03.63",  4589752,  4.0, version_02_05_03_63::ACCUMULATOR_OFFSET},
@@ -19,6 +18,7 @@ const VersionProfile PROFILES[] = {
     {"02.06.00.50",  4589320,  4.0, 0},
     {"02.06.01.50", 13864088,  4.0, 0},
     {"02.07.01.51", 14775608,  4.0, 0},
+    {"02.09.02.50", 22376696,  4.0, 0},
     {nullptr, 0, 4.0, 0},  // sentinel
 };
 
