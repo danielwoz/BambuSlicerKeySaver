@@ -10,6 +10,10 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
 endif()
 
 if(MSVC)
+  # Static C++ runtime: the bundled OpenSSL is linked statically, so a static CRT
+  # keeps the executable free of external runtime DLLs and avoids CRT-linkage
+  # mismatches against those static libraries.
+  set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded")
   # /utf-8: treat sources as UTF-8 and use UTF-8 as the narrow execution charset,
   # so the GUI's literal check/arrow glyphs and status text encode correctly.
   add_compile_options(/EHsc /W3 /utf-8)
@@ -70,6 +74,7 @@ if(WIN32)
     host/main.cpp
     host/known_scan.cpp
     host/plugin_fetch.cpp
+    host/bambu_locate.cpp
     host/logkey.cpp
     host/verdict_flip.cpp
     host/cloud_tap.cpp

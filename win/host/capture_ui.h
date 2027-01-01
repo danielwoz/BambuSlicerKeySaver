@@ -10,6 +10,11 @@ struct CaptureUI {
     void (*on_result)(void* ctx, const char* key_type, bool ok, const char* path);
     // Short status line, e.g. "Recovering config key...".
     void (*on_status)(void* ctx, const char* text);
+    // Estimated overall progress: percent 0..100, active elapsed seconds,
+    // expected normal-range ceiling for slower PCs, and whether elapsed has
+    // exceeded it. Null => no progress updates.
+    void (*on_progress)(void* ctx, int percent, int elapsed_sec, int normal_sec,
+                        bool over_normal);
     // No Bambu printer was found on the LAN (the slicer RSA key needs one; the
     // other keys do not). Return true to continue with the remaining keys, false
     // to abort. Null => continue by default (console behaviour).

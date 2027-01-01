@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <regex>
 #include <set>
 
@@ -41,7 +42,8 @@ static std::string ssdp_field(const std::string& msg, const char* key) {
     return "";
 }
 
-std::vector<LanPrinter> discover_lan_printers(int timeout_s) {
+std::vector<LanPrinter> discover_lan_printers(int timeout_s,
+                                              const std::function<void()>& on_tick) {
     std::vector<LanPrinter> out;
     WSADATA wsa;
     if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return out;
@@ -58,13 +60,14 @@ std::vector<LanPrinter> discover_lan_printers(int timeout_s) {
     mreq.imr_multiaddr.s_addr = inet_addr("239.255.255.250");
     mreq.imr_interface.s_addr = htonl(INADDR_ANY);
     setsockopt(s, IPPROTO_IP, IP_ADD_MEMBERSHIP, (char*)&mreq, sizeof mreq);
-    DWORD to = 1500;
+    DWORD to = 250;
     setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (char*)&to, sizeof to);
 
     const ULONGLONG deadline = GetTickCount64() + (ULONGLONG)(timeout_s < 1 ? 1 : timeout_s) * 1000;
     std::set<std::string> seen;
     char buf[4096];
     while (GetTickCount64() < deadline) {
+        if (on_tick) on_tick();
         sockaddr_in from{};
         int fl = sizeof from;
         int n = recvfrom(s, buf, (int)sizeof buf - 1, 0, (sockaddr*)&from, &fl);

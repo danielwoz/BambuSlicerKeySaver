@@ -47,13 +47,34 @@ win/build/core_selftest.exe        # prints "[selftest] PASS", exit 0
 ```
 
 Run the GUI (bare launch) or the console auto-capture supervisor to recover all
-artifacts end to end. It uses the installed BambuStudio profile
-(`%APPDATA%\BambuStudio`) and the installed network plugin when present:
+artifacts end to end. It finds everything it needs on the machine, or downloads
+it, so it works regardless of what is installed:
+
+- **Account/login state** from the existing `%APPDATA%\BambuStudio` profile.
+- **Signed binaries and certificates** from the located Bambu Studio install
+  (registry + common paths). If Bambu Studio is not installed, it downloads the
+  official portable package once and uses that in place.
+- **Network plugin** (`02.09.02.50`) downloaded from the Bambu CDN when it is
+  missing or the installed copy is a different build.
+
+Downloads use the system `curl` and `tar` (shipped with Windows 10+). The
+executable links OpenSSL and the C++ runtime statically, so no extra DLLs ship
+alongside it. The one exception to "find or download it" is a small public
+printer leaf certificate that Bambu Studio does not ship and that cannot be
+downloaded; it is embedded in the executable (overridden by an external
+`resources\cert\printer_leaf.cer` if present):
 
 ```sh
 win/build/bambu_slicer_key_saver.exe
 win/build/bambu_slicer_key_saver.exe --auto-capture
 ```
+
+While it runs, the GUI shows an estimated percentage progress bar, active
+elapsed time, and a normal-range ceiling (the stage budgets assume slower PCs
+can take twice the reference timings, about four minutes total). The bar
+advances while each key is worked on and jumps to the stage ceiling when that
+key is extracted. The console `--auto-capture` mode also prints periodic
+`[auto-capture] progress ...` lines.
 
 The printer-free slicer RSA capture (`--exp-capture`) runs the plugin's signing
 workers in-process, reconstructs the ten exponent shares, factors the modulus,
@@ -76,8 +97,9 @@ Other modes:
 |---|---|
 | `bambu_slicer_key_saver.exe --from-disk` | Re-read and re-validate a **previously extracted** key cached at `%APPDATA%\BambuStudio\slicer_key.pem`. This reuses a prior capture's result — it is not a fresh extraction, and the file is not provisioned by BambuStudio. |
 | `bambu_slicer_key_saver.exe --capture-selftest` | Offline reconstruction self-test (no plugin). |
-| `bambu_slicer_key_saver.exe --fetch-plugin --plugin-version <v>` | Download a plugin build into the local cache. |
+| `bambu_slicer_key_saver.exe --fetch-plugin --plugin-version <v>` | Explicitly download a plugin build into the local cache (auto-capture downloads the supported build automatically). |
 | `bambu_slicer_key_saver.exe --exp-capture ...` | Printer-free in-process exponent-share capture (see above). |
+| `bambu_slicer_key_saver.exe --calibrate-step-us` | Find the stepper sampling window (`BBL_HOOK_STEP_US`) that reliably reconstructs all ten shares on this machine. Runs a fresh `--exp-capture` trial per candidate window and reports `ok/total` per value plus a recommendation. Tune with `--step-us-list <csv>`, `--cal-rounds <n>`, `--exp-secs <n>`. On a fast CPU the default 20 µs window can span more than the reconstructor's `max_k`, dropping a chain; set the recommended value via `set BBL_HOOK_STEP_US=<n>` before capturing. |
 | `bambu_slicer_key_saver.exe --app-cert-file <pem>` | Supply a public app certificate PEM for `--exp-capture` when the plugin profile does not publish one. |
 | `bambu_slicer_key_saver.exe --find-config-key` | Recover the AES-128 key that decrypts `BambuNetworkEngine.conf`. |
 | `bambu_slicer_key_saver.exe --find-log-key` | Recover the AES-128 key that decrypts the plugin's `debug_network_*.log.enc`. |

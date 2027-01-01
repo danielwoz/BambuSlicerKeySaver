@@ -11,6 +11,7 @@
 #include <psapi.h>
 #include "MinHook.h"
 #include "shim/verify_fake.hpp"
+#include "host/cpu_probe.hpp"
 
 #include <algorithm>
 #include <array>
@@ -94,6 +95,16 @@ static std::atomic<long long> g_step_slices{0};
 static std::atomic<long long> g_step_getfail{0};
 static std::atomic<long long> g_step_setok{0};
 static std::atomic<long long> g_step_setfail{0};
+// Stepper per-sample window (microseconds) chosen from a CPU-speed probe at
+// hook-install time; 0 until set. BBL_HOOK_STEP_US overrides it.
+static std::atomic<int> g_auto_step_us{0};
+// Window the steppers actually ran at this capture, for load-test readback.
+static std::atomic<int> g_used_step_us{0};
+// Load-test signal: how many squarings separated each pair of consecutive
+// recorded accumulator snapshots during reconstruction, as a histogram indexed
+// by squaring count. The window is correct when this stays well under the
+// bridging cap on every machine.
+static std::atomic<long> g_khist[64];
 static CreateThreadFn g_orig_ct = nullptr;
 using NtCreateThreadExFn = NTSTATUS (NTAPI *)(PHANDLE, ACCESS_MASK, PVOID, HANDLE, PVOID, PVOID,
                                              ULONG, SIZE_T, SIZE_T, SIZE_T, PVOID);
@@ -129,8 +140,17 @@ static DWORD WINAPI hook_stepper_entry(LPVOID param) {
     const bool prod = g_hookmem_enabled.load(std::memory_order_relaxed);
     int steps = prod ? 100000 : 2000;
     if (const char* e = std::getenv("BBL_HOOK_STEPS")) { int v = std::atoi(e); if (v > 0) steps = v; }
-    int delay_us = prod ? 20 : 30;
-    if (const char* e = std::getenv("BBL_HOOK_STEP_US")) { int v = std::atoi(e); if (v >= 0) delay_us = v; }
+    // Window: explicit BBL_HOOK_STEP_US wins; otherwise the auto value picked
+    // from the CPU-speed probe at hook install (prod capture); 30 for selftest.
+    int delay_us;
+    if (const char* e = std::getenv("BBL_HOOK_STEP_US")) {
+        int v = std::atoi(e);
+        delay_us = (v >= 0) ? v : (prod ? g_auto_step_us.load(std::memory_order_relaxed) : 30);
+    } else {
+        delay_us = prod ? g_auto_step_us.load(std::memory_order_relaxed) : 30;
+    }
+    if (delay_us <= 0) delay_us = prod ? 16 : 30;
+    { int ex = 0; g_used_step_us.compare_exchange_strong(ex, delay_us); }
     LARGE_INTEGER freq{}, t0{}, tn{};
     QueryPerformanceFrequency(&freq);
     LONGLONG ticks = (LONGLONG)((double)freq.QuadPart * (double)delay_us / 1000000.0);
@@ -324,6 +344,15 @@ static bool install_thread_hook_mem(int max_hold) {
         return false;
     }
     g_hookmem_enabled.store(true, std::memory_order_relaxed);
+    // Pick the stepper sampling window from a one-shot CPU-speed probe (unless
+    // BBL_HOOK_STEP_US forces it), done here so it never suspends a held worker.
+    if (std::getenv("BBL_HOOK_STEP_US")) {
+        g_auto_step_us.store(0, std::memory_order_relaxed);
+    } else {
+        int aus = bbl::auto_step_us();
+        g_auto_step_us.store(aus, std::memory_order_relaxed);
+        std::fprintf(stderr, "[exp-capture] auto stepper window=%dus (CPU-speed probe)\n", aus);
+    }
     bbl::set_plugin_thread_max_hold(max_hold);
     bbl::set_plugin_thread_created_callback(&plugin_thread_cb);
     bbl::set_plugin_thread_suspend_hook(true);
@@ -2195,6 +2224,7 @@ static bool reconstruct_chain_for_tid(DWORD tid,
                 BN_add_word(exp, contrib);
                 BN_copy(last, y);
                 ++accepted;
+                if (kfound < 64) g_khist[kfound].fetch_add(1, std::memory_order_relaxed);
                 if (contrib >= invpow.size() ||
                     !BN_lebin2bn(reinterpret_cast<const uint8_t*>(invpow[contrib].data()), 256, invc) ||
                     !BN_mod_mul(invlast, invcur, invc, N, ctx)) {
@@ -2220,9 +2250,12 @@ static bool reconstruct_chain_for_tid(DWORD tid,
         return false;
     };
 
-    // Hook-stepped captures are dense (adjacent samples differ by 0-1 squarings).
+    // Hook-stepped captures are dense (adjacent samples usually differ by a few
+    // squarings). The cap is set well above the window's target gap so an
+    // occasional large gap on an unseen machine still bridges rather than
+    // dropping the whole chain; the load test keeps the typical gap small.
     for (size_t ai = 0; ai < anchors.size() && ai < 8; ++ai)
-        if (attempt(anchors[ai], 16)) return true;
+        if (attempt(anchors[ai], 48)) return true;
     return false;
 }
 
@@ -2487,6 +2520,7 @@ static bool recover_exp_key_from_memory(const BIGNUM* N, BN_CTX* ctx,
                                         const std::vector<std::vector<uint8_t>>& descs,
                                         const std::string& out_path,
                                         int* out_chains, std::string& detail) {
+    for (int i = 0; i < 64; ++i) g_khist[i].store(0, std::memory_order_relaxed);
     auto rec_t0 = std::chrono::steady_clock::now();
     auto rec_ms = [&]() -> long long {
         return (long long)std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -2554,54 +2588,93 @@ static bool recover_exp_key_from_memory(const BIGNUM* N, BN_CTX* ctx,
         std::vector<ProdChain> chains;
         auto ch_t0 = std::chrono::steady_clock::now();
         long long chain_total_ms = 0, match_total_ms = 0;
-        for (DWORD tid : tids) {
-            BIGNUM* exp = nullptr; BIGNUM* last = nullptr;
-            int bits = 0, ok = 0, fails = 0;
-            auto rc_t0 = std::chrono::steady_clock::now();
-            bool rc_ok = reconstruct_chain_for_tid(tid, by_tid[tid], N, base, ctx, cmap, invpow,
-                                                   &exp, &last, &bits, &ok, &fails);
-            chain_total_ms += (long long)std::chrono::duration_cast<std::chrono::milliseconds>(
-                std::chrono::steady_clock::now() - rc_t0).count();
-            if (!rc_ok) continue;
-            auto mt_t0 = std::chrono::steady_clock::now();
-            ProdChain c;
-            c.tid = tid; c.exp = exp; c.last = last; c.bits = bits; c.ok = ok; c.fails = fails;
-            BIGNUM* invlast = BN_new();
-            BIGNUM* r = BN_new();
-            BIGNUM* f = BN_new();
-            BIGNUM* tmp = BN_new();
-            bool have = false;
-            unsigned bestC = 0;
-            int bestHi = 0;
-            bool bestValid = false;
-            if (invlast && r && f && tmp && BN_mod_inverse(invlast, last, N, ctx)) {
-                for (const auto& cand : desc_cands) {
-                    BN_lebin2bn(cand.val.data(), 256, f);
-                    if (BN_cmp(f, N) >= 0) continue;
-                    BN_mod_mul(r, f, invlast, N, ctx);
-                    auto it = cmap.find(bn_key_le256(r));
-                    if (it == cmap.end()) continue;
-                    unsigned C = it->second;
-                    BN_copy(tmp, exp); BN_add_word(tmp, C);
-                    if (cand.valid && BN_num_bits(tmp) > 4 * cand.hi) continue;
-                    if (!have || (cand.valid && !bestValid) ||
-                        (cand.valid == bestValid && C < bestC)) {
-                        have = true; bestC = C; bestHi = cand.hi; bestValid = cand.valid;
+        {
+            // Worker chains are independent: give each its own BN_CTX and share
+            // the read-only contribution map, so the chains reconstruct in
+            // parallel instead of one after another.
+            struct TChain {
+                DWORD tid = 0;
+                BIGNUM* exp = nullptr;
+                BIGNUM* last = nullptr;
+                int bits = 0, ok = 0, fails = 0;
+                bool rc_ok = false;
+            };
+            std::vector<TChain> tc(tids.size());
+            // Resolve each worker's record list once; the map itself is not
+            // touched from the reconstruction threads.
+            std::vector<const std::vector<const HookMemRec*>*> tgroups(tids.size());
+            for (size_t i = 0; i < tids.size(); ++i) {
+                auto it = by_tid.find(tids[i]);
+                tgroups[i] = (it != by_tid.end()) ? &it->second : nullptr;
+            }
+            std::atomic<size_t> next{0};
+            const unsigned nthr = (unsigned)std::min<size_t>(tids.size(), 10);
+            auto run = [&]() {
+                BN_CTX* lctx = BN_CTX_new();
+                if (!lctx) return;
+                for (;;) {
+                    size_t i = next.fetch_add(1, std::memory_order_relaxed);
+                    if (i >= tids.size()) break;
+                    TChain& t = tc[i];
+                    t.tid = tids[i];
+                    if (!tgroups[i]) continue;
+                    t.rc_ok = reconstruct_chain_for_tid(tids[i], *tgroups[i], N, base, lctx,
+                                                        cmap, invpow, &t.exp, &t.last,
+                                                        &t.bits, &t.ok, &t.fails);
+                }
+                BN_CTX_free(lctx);
+            };
+            std::vector<std::thread> th;
+            for (unsigned i = 0; i < nthr; ++i) th.emplace_back(run);
+            for (auto& t : th) t.join();
+            chain_total_ms = (long long)std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - ch_t0).count();
+            for (TChain& t : tc) {
+                if (!t.rc_ok) continue;
+                const DWORD tid = t.tid;
+                BIGNUM* exp = t.exp;
+                BIGNUM* last = t.last;
+                const int bits = t.bits, ok = t.ok, fails = t.fails;
+                auto mt_t0 = std::chrono::steady_clock::now();
+                ProdChain c;
+                c.tid = tid; c.exp = exp; c.last = last; c.bits = bits; c.ok = ok; c.fails = fails;
+                BIGNUM* invlast = BN_new();
+                BIGNUM* r = BN_new();
+                BIGNUM* f = BN_new();
+                BIGNUM* tmp = BN_new();
+                bool have = false;
+                unsigned bestC = 0;
+                int bestHi = 0;
+                bool bestValid = false;
+                if (invlast && r && f && tmp && BN_mod_inverse(invlast, last, N, ctx)) {
+                    for (const auto& cand : desc_cands) {
+                        BN_lebin2bn(cand.val.data(), 256, f);
+                        if (BN_cmp(f, N) >= 0) continue;
+                        BN_mod_mul(r, f, invlast, N, ctx);
+                        auto it = cmap.find(bn_key_le256(r));
+                        if (it == cmap.end()) continue;
+                        unsigned C = it->second;
+                        BN_copy(tmp, exp); BN_add_word(tmp, C);
+                        if (cand.valid && BN_num_bits(tmp) > 4 * cand.hi) continue;
+                        if (!have || (cand.valid && !bestValid) ||
+                            (cand.valid == bestValid && C < bestC)) {
+                            have = true; bestC = C; bestHi = cand.hi; bestValid = cand.valid;
+                        }
                     }
                 }
+                if (invlast) BN_free(invlast);
+                if (r) BN_free(r);
+                if (f) BN_free(f);
+                if (tmp) BN_free(tmp);
+                c.nexp = BN_dup(exp);
+                if (have) {
+                    c.matched = true; c.ext_c = bestC; c.hi = bestHi; c.hi_valid = bestValid;
+                    BN_add_word(c.nexp, bestC);
+                }
+                match_total_ms += (long long)std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - mt_t0).count();
+                chains.push_back(c);
             }
-            if (invlast) BN_free(invlast);
-            if (r) BN_free(r);
-            if (f) BN_free(f);
-            if (tmp) BN_free(tmp);
-            c.nexp = BN_dup(exp);
-            if (have) {
-                c.matched = true; c.ext_c = bestC; c.hi = bestHi; c.hi_valid = bestValid;
-                BN_add_word(c.nexp, bestC);
-            }
-            match_total_ms += (long long)std::chrono::duration_cast<std::chrono::milliseconds>(
-                std::chrono::steady_clock::now() - mt_t0).count();
-            chains.push_back(c);
         }
         std::fprintf(stderr, "[exp-timing] cmap_ms=%lld reconstruct_ms=%lld match_ms=%lld\n",
                      cm_ms, chain_total_ms, match_total_ms);
@@ -2655,6 +2728,56 @@ static bool recover_exp_key_from_memory(const BIGNUM* N, BN_CTX* ctx,
     for (BIGNUM* b : bases) BN_free(b);
     if (detail.empty()) detail = "fewer than ten share chains reconstructed";
     return false;
+}
+
+// Load test: summarize the squaring-gap histogram collected during
+// reconstruction and, from the window that produced it, recommend the window
+// that would land the typical gap on kTargetGap squarings. Because gap count
+// scales with the per-sample window and the measured machine's squaring rate,
+// targeting a fixed gap is correct on any CPU: a fast machine is driven to a
+// smaller window, a slow one to a larger window, with no hardcoded constant.
+// Always logs the measurement; also writes it to BBL_EXP_KSTATS when set so a
+// supervising process can read it across the capture child's teardown.
+static void emit_kstats() {
+    long total = 0;
+    for (int i = 0; i < 64; ++i) total += g_khist[i].load(std::memory_order_relaxed);
+    int k50 = 0, k90 = 0, kmax = 0;
+    if (total > 0) {
+        long acc = 0;
+        for (int i = 0; i < 64; ++i) {
+            const long h = g_khist[i].load(std::memory_order_relaxed);
+            if (h > 0) kmax = i;
+            acc += h;
+            if (k50 == 0 && acc * 2 >= total) k50 = i;
+            if (k90 == 0 && acc * 10 >= total * 9) k90 = i;
+        }
+    }
+    int w = g_used_step_us.load(std::memory_order_relaxed);
+    const int kTargetGap = 4;   // typical gap to aim for, well under the cap
+    const int kMinW = 8, kMaxW = 40;
+    int recommend = w;
+    if (total > 0 && w > 0) {
+        int basis = k90 > 0 ? k90 : (k50 > 0 ? k50 : 1);
+        double scaled = (double)w * (double)kTargetGap / (double)basis + 0.5;
+        recommend = (int)scaled;
+        if (recommend < kMinW) recommend = kMinW;
+        if (recommend > kMaxW) recommend = kMaxW;
+    }
+    std::fprintf(stderr,
+                 "[exp-kstats] window_us=%d n=%ld k50=%d k90=%d kmax=%d recommended_step_us=%d\n",
+                 w, total, k50, k90, kmax, recommend);
+    std::fflush(stderr);
+    if (const char* kp = std::getenv("BBL_EXP_KSTATS")) {
+        if (kp[0]) {
+            FILE* kf = std::fopen(kp, "w");
+            if (kf) {
+                std::fprintf(kf,
+                             "window_us=%d\nn=%ld\nk50=%d\nk90=%d\nkmax=%d\nrecommended_step_us=%d\n",
+                             w, total, k50, k90, kmax, recommend);
+                std::fclose(kf);
+            }
+        }
+    }
 }
 
 ExpCaptureResult capture_exp_shares_and_recover(const std::string& app_cert_pem,
@@ -2791,15 +2914,23 @@ ExpCaptureResult capture_exp_shares_and_recover(const std::string& app_cert_pem,
     const int timeout_ms = (seconds > 0) ? seconds * 1000 : 300000;
     auto t0 = std::chrono::steady_clock::now();
     bool started_all = false;
+    bool stalled = false;
     long last_progress = -1;
+    long done_prev = 0;
+    long first_done_ms = -1;
+    long last_done_ms = -1;
+    long last_elapsed_ms = -1;
     while (std::chrono::duration_cast<std::chrono::milliseconds>(
                std::chrono::steady_clock::now() - t0).count() < timeout_ms) {
         long elapsed = (long)std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now() - t0).count();
+        last_elapsed_ms = elapsed;
+        int started = g_steppers_started.load();
+        int active = g_steppers_active.load();
         if (elapsed / 2000 != last_progress) {
             last_progress = elapsed / 2000;
             std::fprintf(stderr, "[exp-capture] wait %ldms started=%d active=%d hook_recs=%zu tables=%zu descs=%zu flip_hits=%lld slices=%lld getfail=%lld setok=%lld setfail=%lld\n",
-                         elapsed, g_steppers_started.load(), g_steppers_active.load(),
+                         elapsed, started, active,
                          g_hookmem_count.load(std::memory_order_relaxed),
                          table_count.load(std::memory_order_relaxed),
                          desc_count.load(std::memory_order_relaxed),
@@ -2809,15 +2940,55 @@ ExpCaptureResult capture_exp_shares_and_recover(const std::string& app_cert_pem,
                          g_step_setok.load(std::memory_order_relaxed),
                          g_step_setfail.load(std::memory_order_relaxed));
         }
-        if (g_steppers_started.load() >= 10 && g_steppers_active.load() == 0) {
+        if (started >= 10 && active == 0) {
             started_all = true;
             trig_paused.store(true, std::memory_order_relaxed);
             break;
         }
+        long done = (long)started - (long)active;
+        if (done > done_prev) {
+            done_prev = done;
+            last_done_ms = elapsed;
+            if (first_done_ms < 0) first_done_ms = elapsed;
+        }
+        // Adaptive stall deadline: once a stepper has finished, the remaining
+        // chains complete within a bounded multiple of the first one's
+        // runtime. If some steppers are still running but no further stepper
+        // finishes for that long, one is stuck; stop waiting and let the
+        // caller's retry take over instead of burning the full timeout.
+        // BBL_STALL_MS overrides the computed budget (for calibration runs).
+        if (first_done_ms >= 0 && active > 0) {
+            long budget_ms = std::max(12000L, first_done_ms * 4);
+            if (const char* sm = std::getenv("BBL_STALL_MS")) {
+                int v = std::atoi(sm);
+                if (v > 0) budget_ms = v;
+            }
+            if (elapsed - last_done_ms > budget_ms) {
+                stalled = true;
+                break;
+            }
+        }
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    if (stalled) {
+        std::fprintf(stderr, "[exp-capture] stall: no stepper finished for %ldms "
+                             "(first done at %ldms, started=%d active=%d); abandoning wait early\n",
+                     last_done_ms >= 0 ? last_elapsed_ms - last_done_ms : 0L, first_done_ms,
+                     g_steppers_started.load(), g_steppers_active.load());
+        std::fflush(stderr);
     }
     std::fprintf(stderr, "[exp-capture] wait done started_all=%d started=%d active=%d\n",
                  (int)started_all, g_steppers_started.load(), g_steppers_active.load());
+    std::fflush(stderr);
+    if (!started_all && g_steppers_started.load() >= 10 && g_steppers_active.load() == 0)
+        started_all = true;   // all steppers completed just as the wait ended
+    if (!started_all) {
+        // Incomplete capture: skip the teardown and recovery path, which waits
+        // on threads that may never reach a quiescent state, and end the
+        // process directly. A retry runs in a fresh process.
+        std::fflush(stderr);
+        TerminateProcess(GetCurrentProcess(), 1u);
+    }
     if (started_all) {
         std::this_thread::sleep_for(std::chrono::milliseconds(700));
     } else {
@@ -2830,21 +3001,31 @@ ExpCaptureResult capture_exp_shares_and_recover(const std::string& app_cert_pem,
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        std::fprintf(stderr, "[exp-capture] abort sent, active=%d\n", g_steppers_active.load());
+        std::fflush(stderr);
     }
     std::fprintf(stderr, "[exp-capture] stopping poller and hook\n");
+    std::fflush(stderr);
     stop.store(true, std::memory_order_relaxed);
     if (poller.joinable()) poller.join();
+    std::fprintf(stderr, "[exp-capture] poller joined\n");
+    std::fflush(stderr);
     stop_thread_hook_mem();
     bbl::flip_stop_background_rearm();
+    std::fprintf(stderr, "[exp-capture] rearm stopped\n");
+    std::fflush(stderr);
     // The trigger thread can still be inside a blocking send_message call; it
     // is detached and will end when the process exits.
     if (trig.joinable()) trig.detach();
     std::fprintf(stderr, "[exp-capture] capture finished: threads_started=%d tables=%zu descs=%zu hook_recs=%zu\n",
                  g_steppers_started.load(), tables.size(), descs.size(), g_hookmem.size());
+    std::fflush(stderr);
 
     std::fprintf(stderr, "[exp-capture] starting recovery...\n");
+    std::fflush(stderr);
     bool ok = recover_exp_key_from_memory(N, bnctx, tables, descs, out_path, &res.chains, res.detail);
     res.ok = ok;
+    emit_kstats();
     std::fprintf(stderr, "[exp-capture] recovery returned ok=%d chains=%d detail=%s\n",
                  (int)ok, res.chains, res.detail.c_str());
     if (ok) std::fprintf(stderr, "[exp-capture] *** KEY RECOVERED: %d chains, %s -> %s ***\n",
