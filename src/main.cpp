@@ -156,7 +156,8 @@ static void usage_simple(const char* prog) {
         "\n"
         "Optional:\n"
         "  --plugin PATH       libbambu_networking.so path (probes defaults)\n"
-        "  --dev-id ID         Device ID (required; e.g. a printer serial number)\n"
+        "  --dev-id ID         Device ID (default: last device in BambuStudio.conf,\n"
+        "                      or a synthetic placeholder if none is set)\n"
         "  --out PATH          Output path for the PKCS#1 RSA private key PEM\n"
         "                      (default: <BambuStudio config dir>/slicer_key.pem)\n"
         "  --timeout N         Seconds before giving up (default: 120)\n"
@@ -199,6 +200,8 @@ int main(int argc, char** argv) {
         sigaction(SIGTERM, &sa, nullptr);
         sigaction(SIGINT,  &sa, nullptr);
     }
+    // A closed socket during shutdown must not terminate the process.
+    signal(SIGPIPE, SIG_IGN);
 
     prctl(PR_SET_NAME, "bambustu_main", 0, 0, 0);
 
@@ -253,15 +256,18 @@ int main(int argc, char** argv) {
         return 2;
     }
 
-    // Auto-detect device ID from BambuStudio.conf if not provided (shared helper).
+    // Auto-detect device ID from BambuStudio.conf; when no profile exists, fall
+    // back to a synthetic placeholder so the tool runs without flags on a
+    // fresh machine.
     if (args.dev_id.empty()) {
         args.dev_id = bbl_config::detect_last_machine();
-        if (!args.dev_id.empty())
+        if (!args.dev_id.empty()) {
             LOG_I("auto-detected dev_id from BambuStudio.conf: %s", args.dev_id.c_str());
-    }
-    if (args.dev_id.empty()) {
-        std::fprintf(stderr, "error: --dev-id is required (see --help)\n");
-        return 2;
+        } else {
+            args.dev_id = "000000000000001";
+            LOG_I("no BambuStudio profile found; using synthetic dev_id: %s",
+                  args.dev_id.c_str());
+        }
     }
 
     g_verbose = args.verbose;
@@ -340,9 +346,42 @@ int main(int argc, char** argv) {
     // ---- Start fake printer broker ----
     LOG_I("starting fake TLS MQTT broker on 127.0.0.1:8883");
     FakePrinterBroker fake_broker;
+    {
+        // The plugin verifies the printer certificate reported during device
+        // certificate installation against the Bambu CA chain.
+        std::string leaf_path = find_cert_file(args.plugin_path, "printer_leaf.cer");
+        if (!leaf_path.empty()) {
+            std::string pem = slurp(leaf_path);
+            if (!pem.empty()) {
+                fake_broker.printer_cert_pem = pem;
+                LOG_I("printer certificate: %s", leaf_path.c_str());
+            }
+        } else {
+            LOG_W("printer_leaf.cer not found — device certificate verification may fail");
+        }
+    }
     if (!fake_broker.start(args.dev_id)) {
         LOG_E("failed to start fake printer broker on port 8883");
         return 4;
+    }
+    {
+        // printer.cer is trust material for the plugin's TLS stack. Prepend
+        // the broker's local issuing CA and keep the upstream Bambu CA bundle.
+        std::string pcer = cert_dir + "/printer.cer";
+        std::string existing;
+        FILE* ef = fopen(pcer.c_str(), "rb");
+        if (ef) {
+            char b[8192]; size_t n;
+            while ((n = fread(b, 1, sizeof(b), ef)) > 0) existing.append(b, n);
+            fclose(ef);
+        }
+        int pfd = open(pcer.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        if (pfd >= 0) {
+            std::string bundle = fake_broker.printer_ca_pem + "\n" + existing;
+            (void)!write(pfd, bundle.data(), bundle.size());
+            close(pfd);
+            LOG_I("printer trust bundle written: %s", pcer.c_str());
+        }
     }
     g_connect_redirect_so_path = fake_broker.connect_redirect_so_path;
     g_watchdog_v2_so_path      = fake_broker.watchdog_v2_so_path;
@@ -437,6 +476,11 @@ int main(int argc, char** argv) {
     } else {
         LOG_I("openat supervisor not started (no notif_fd)");
     }
+    // Keep the supervisor alive while capture attempts retry; it is stopped
+    // when main exits.
+    struct OpenatSupervisorGuard {
+        ~OpenatSupervisorGuard() { stop_openat_supervisor(); }
+    } openat_supervisor_guard;
 
     // ---- Wait for plugin to be loaded ----
     LOG_I("waiting for libbambu_networking to map (max 90s)...");
@@ -500,13 +544,25 @@ int main(int argc, char** argv) {
         }
     }
 
-    // ---- Arm DR0 and capture ----
-    LOG_I("attaching to PID %d for d-capture (timeout=%ds)...",
+    // ---- Capture signing exponent ----
+    LOG_I("capturing signing exponent from PID %d (timeout=%ds)...",
           (int)target_pid, args.timeout_s);
 
     bool require_bytes = true;
-    CaptureResult cap = drive_capture_attach(target_pid, args.plugin_path,
-                                             args.timeout_s, require_bytes, ver);
+    int capture_attempts = 3;
+    if (const char* ca = std::getenv("BBL_CAPTURE_ATTEMPTS")) {
+        int v = std::atoi(ca);
+        if (v > 0) capture_attempts = v;
+    }
+    CaptureResult cap;
+    for (int attempt = 1; attempt <= capture_attempts; ++attempt) {
+        cap = drive_capture_attach(target_pid, args.plugin_path,
+                                   args.timeout_s, require_bytes, ver);
+        if (cap.ok) break;
+        if (attempt < capture_attempts)
+            LOG_W("capture attempt %d/%d did not recover the exponent; retrying",
+                  attempt, capture_attempts);
+    }
 
     // Write any recovered BambuNetworkEngine.conf plaintext candidates next to
     // the key output (independent of whether the RSA capture succeeded).
@@ -578,10 +634,7 @@ int main(int argc, char** argv) {
     }
 
     if (!cap.ok) {
-        LOG_E("capture failed: only %zu bytes (need %d)",
-              cap.stream.size(), version_02_05_03_63::TOTAL_BYTES);
-        if (cap.total_traps > 0)
-            LOG_W("trap count = %d (expected multiples of 256)", cap.total_traps);
+        LOG_E("capture failed: signing exponent was not recovered");
         LOG_I("daemon log tail:");
         {
             FILE* f = fopen(daemon_log.c_str(), "r");
@@ -599,34 +652,37 @@ int main(int argc, char** argv) {
         }
         return 5;
     }
-    LOG_I("byte stream complete (%zu bytes), traps=%d sign_cycles=%d",
-          cap.stream.size(), cap.total_traps, cap.sign_cycles);
-
     // ---- Reconstruct ----
     int min_matches = args.no_envelopes ? 0 : 3;
 
-    DRecon R = reconstruct_no_N(cap.stream, version_02_05_03_63::E_PUB,
-                                version_02_05_03_63::MAX_K);
+    DRecon R;
     bn::BigInt N_used;
-    if (R.ok) {
-        N_used = bn::mul(R.p, R.q);
-        LOG_I("recovered N from captured CRT factors (%d bits)", N_used.bit_length());
+    if (cap.have_exponent) {
+        N_used = bn::from_bytes_be(cap.N_be.data(), cap.N_be.size());
+        R.ok   = true;
+        R.mode = "exponent_shares";
+        R.p    = bn::from_bytes_be(cap.p_be.data(),  cap.p_be.size());
+        R.q    = bn::from_bytes_be(cap.q_be.data(),  cap.q_be.size());
+        R.d    = bn::from_bytes_be(cap.d_be.data(),  cap.d_be.size());
+        R.dp   = bn::from_bytes_be(cap.dp_be.data(), cap.dp_be.size());
+        R.dq   = bn::from_bytes_be(cap.dq_be.data(), cap.dq_be.size());
+        LOG_I("recovered N from signing capture (%d bits)", N_used.bit_length());
         if (!N.is_zero()) {
             if (bn::BigInt::cmp(N_used, N) == 0)
                 LOG_I("recovered N matches --modulus cross-check");
             else
                 LOG_W("recovered N DIFFERS from --modulus — using recovered N");
         }
+    } else {
+        R = reconstruct_no_N(cap.stream, version_02_05_03_63::E_PUB,
+                             version_02_05_03_63::MAX_K);
+        if (R.ok) {
+            N_used = bn::mul(R.p, R.q);
+            LOG_I("recovered N from captured CRT factors (%d bits)", N_used.bit_length());
+        }
     }
     if (!R.ok) {
-        LOG_E("reconstruction failed (factor recovery produced no valid mode)");
-        std::string hex;
-        char buf[3];
-        for (size_t i = 0; i < std::min<size_t>(64, cap.stream.size()); ++i) {
-            snprintf(buf, 3, "%02x", cap.stream[i]);
-            hex += buf;
-        }
-        LOG_W("stream[0..63]: %s", hex.c_str());
+        LOG_E("reconstruction failed (no valid recovery mode)");
         return 6;
     }
     LOG_I("factor recovery: k=%d mode=%s", R.k_found, R.mode.c_str());
@@ -662,6 +718,9 @@ int main(int argc, char** argv) {
         char cert_path[300];
         snprintf(cert_path, sizeof(cert_path), "%s/slicer_base64.cer", cert_dir.c_str());
         unlink(cert_path);
+        char pc_path[300];
+        snprintf(pc_path, sizeof(pc_path), "%s/printer.cer", cert_dir.c_str());
+        unlink(pc_path);
         char dlog_path[300];
         snprintf(dlog_path, sizeof(dlog_path), "%s/daemon.log", cert_dir.c_str());
         unlink(dlog_path);

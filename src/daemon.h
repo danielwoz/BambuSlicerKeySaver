@@ -17,6 +17,11 @@ std::string probe_plugin_path();
 // Download plugin from Bambu CDN if not cached; returns path or empty.
 std::string download_plugin_if_needed();
 
+// Locate a bundled certificate resource (e.g. slicer_base64.cer, printer.cer,
+// printer_leaf.cer) relative to the binary, the plugin, or standard install
+// directories; returns empty if not found.
+std::string find_cert_file(const std::string& plugin_path, const char* filename);
+
 // Locate slicer cert and write it to a tmpdir; returns tmpdir path or empty.
 // cert_override: explicit path (from --cert); empty = auto-search relative to plugin.
 std::string write_cert_tmpdir(pid_t pid, const std::string& plugin_path,

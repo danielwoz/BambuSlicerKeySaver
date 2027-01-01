@@ -1,8 +1,14 @@
 #include "capture.h"
 #include "key_oracle.h"           // bbl_oracle:: oracles + scoring (pulls in conf_oracle.h)
 #define OPENSSL_SUPPRESS_DEPRECATED
+#include "fake_broker.h"
 #include <openssl/aes.h>
+#include <openssl/bn.h>
+#include <openssl/pem.h>
+#include <openssl/rsa.h>
+#include <openssl/x509.h>
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <cstdint>
@@ -10,8 +16,10 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 #include <arpa/inet.h>
 #include <dirent.h>
@@ -48,55 +56,6 @@ std::string g_plugin_path_detect;
 // ============================================================================
 // ptrace helpers
 // ============================================================================
-static const long DR_OFFSET = offsetof(struct user, u_debugreg[0]);
-static bool g_suppress_dr_errors = false;
-
-static bool poke_dr(pid_t pid, int idx, uint64_t val) {
-    long off = DR_OFFSET + idx * (long)sizeof(uint64_t);
-    if (ptrace(PTRACE_POKEUSER, pid, (void*)off, (void*)val) < 0) {
-        if (!g_suppress_dr_errors) {
-            LOG_E("PTRACE_POKEUSER dr%d: %s", idx, strerror(errno));
-        }
-        return false;
-    }
-    return true;
-}
-
-static long peek_dr(pid_t pid, int idx) {
-    long off = DR_OFFSET + idx * (long)sizeof(uint64_t);
-    errno = 0;
-    long v = ptrace(PTRACE_PEEKUSER, pid, (void*)off, 0);
-    if (errno != 0) return -1;
-    return v;
-}
-
-
-
-static bool arm_dr_on_tid(pid_t tid, uint64_t acc_va) {
-    if (!poke_dr(tid, 0, acc_va))     return false;
-    if (!poke_dr(tid, 6, 0))          return false;
-    if (!poke_dr(tid, 7, 0x00000401)) return false;
-    return true;
-}
-
-static bool disarm_dr_on_tid(pid_t tid) {
-    poke_dr(tid, 7, 0);
-    poke_dr(tid, 6, 0);
-    poke_dr(tid, 0, 0);
-    poke_dr(tid, 1, 0);
-    poke_dr(tid, 2, 0);
-    poke_dr(tid, 3, 0);
-    return true;
-}
-
-static bool cont_with_sig(pid_t tid, int sig) {
-    if (ptrace(PTRACE_CONT, tid, 0, (void*)(long)sig) < 0) {
-        LOG_W("PTRACE_CONT tid=%d sig=%d: %s", tid, sig, strerror(errno));
-        return false;
-    }
-    return true;
-}
-
 static pid_t read_tracer_pid(pid_t pid) {
     char path[64];
     std::snprintf(path, sizeof(path), "/proc/%d/status", (int)pid);
@@ -227,15 +186,35 @@ static std::vector<std::string> scan_for_conf_json(pid_t pid,
                 for (int b = 0; b < n; b += 16) AES_decrypt(ct + b, pt + b, &dk);
                 return true;
             };
-            for (size_t o = 0; o + 16 <= rn && out_key.empty(); o += 4) {
-                for (int ki = 0; ki < 2; ++ki) {
-                    int kl = klens[ki];
-                    if (o + (size_t)kl > rn) continue;
-                    if (bbl_oracle::conf_key_matches(buf.data() + o, kl, dec)) {
-                        out_key.assign(buf.data() + o, buf.data() + o + kl);
-                        break;
-                    }
+            if (out_key.empty() && rn >= 16) {
+                size_t n_off = (rn - 16) / 4 + 1;
+                unsigned T = std::min<unsigned>(std::thread::hardware_concurrency()
+                                                ? std::thread::hardware_concurrency() : 4u, 16u);
+                if (n_off < 65536) T = 1;
+                std::atomic<bool> found{false};
+                std::mutex kmu;
+                std::vector<std::thread> ths;
+                for (unsigned ti = 0; ti < T; ++ti) {
+                    ths.emplace_back([&, ti, T]() {
+                        size_t beg = n_off * ti / T;
+                        size_t end = n_off * (ti + 1) / T;
+                        for (size_t oi = beg; oi < end && !found.load(std::memory_order_relaxed); ++oi) {
+                            size_t o = oi * 4;
+                            for (int ki = 0; ki < 2; ++ki) {
+                                int kl = klens[ki];
+                                if (o + (size_t)kl > rn) continue;
+                                if (bbl_oracle::conf_key_matches(buf.data() + o, kl, dec)) {
+                                    std::lock_guard<std::mutex> lk(kmu);
+                                    if (out_key.empty())
+                                        out_key.assign(buf.data() + o, buf.data() + o + kl);
+                                    found.store(true, std::memory_order_relaxed);
+                                    break;
+                                }
+                            }
+                        }
+                    });
                 }
+                for (auto& t : ths) t.join();
             }
         }
 
@@ -315,10 +294,31 @@ static std::vector<uint8_t> scan_for_log_key(pid_t pid) {
             size_t want = std::min<uint64_t>(4096, hi - cur);
             (void)read_tracee_mem(pid, cur, buf.data() + (cur - lo), want);
         }
-        for (size_t o = 0; o + 16 <= rn && out_key.empty(); o += 4) {
-            if (bbl_oracle::log_key_matches(buf.data() + o, dec)) {
-                out_key.assign(buf.data() + o, buf.data() + o + 16);
+        if (out_key.empty() && rn >= 16) {
+            size_t n_off = (rn - 16) / 4 + 1;
+            unsigned T = std::min<unsigned>(std::thread::hardware_concurrency()
+                                            ? std::thread::hardware_concurrency() : 4u, 16u);
+            if (n_off < 65536) T = 1;
+            std::atomic<bool> found{false};
+            std::mutex kmu;
+            std::vector<std::thread> ths;
+            for (unsigned ti = 0; ti < T; ++ti) {
+                ths.emplace_back([&, ti, T]() {
+                    size_t beg = n_off * ti / T;
+                    size_t end = n_off * (ti + 1) / T;
+                    for (size_t oi = beg; oi < end && !found.load(std::memory_order_relaxed); ++oi) {
+                        size_t o = oi * 4;
+                        if (bbl_oracle::log_key_matches(buf.data() + o, dec)) {
+                            std::lock_guard<std::mutex> lk(kmu);
+                            if (out_key.empty())
+                                out_key.assign(buf.data() + o, buf.data() + o + 16);
+                            found.store(true, std::memory_order_relaxed);
+                            break;
+                        }
+                    }
+                });
             }
+            for (auto& t : ths) t.join();
         }
         if (!out_key.empty()) break;
     }
@@ -329,177 +329,6 @@ static std::vector<uint8_t> scan_for_log_key(pid_t pid) {
 }
 
 // Scan memory for the byte_load+accumulator pair.
-static uint64_t discover_accumulator_pc(pid_t child, uint64_t lo, uint64_t hi,
-                                        uint64_t* discovered_wrap_va,
-                                        uint64_t* discovered_byte_va,
-                                        int* discovered_conv) {
-    if (discovered_wrap_va) *discovered_wrap_va = 0;
-    if (discovered_conv) *discovered_conv = 0;
-    if (discovered_byte_va) *discovered_byte_va = 0;
-
-    static const uint8_t K_BE[] = {
-        0x42,0x8a,0x2f,0x98, 0x71,0x37,0x44,0x91,
-        0xb5,0xc0,0xfb,0xcf, 0xe9,0xb5,0xdb,0xa5
-    };
-    static const uint8_t K_LE[] = {
-        0x98,0x2f,0x8a,0x42, 0x91,0x44,0x37,0x71,
-        0xcf,0xfb,0xc0,0xb5, 0xa5,0xdb,0xb5,0xe9
-    };
-    uint64_t k_table_va = 0;
-    {
-        std::vector<uint8_t> buf(4096 + 32);
-        for (uint64_t cur = lo; cur < hi && !k_table_va; cur += 4096) {
-            size_t want = std::min<uint64_t>(4096, hi - cur);
-            if (!read_tracee_mem(child, cur, buf.data(), want)) continue;
-            for (size_t i = 0; i + 16 <= want; ++i) {
-                if (std::memcmp(buf.data() + i, K_BE, 16) == 0 ||
-                    std::memcmp(buf.data() + i, K_LE, 16) == 0) {
-                    k_table_va = cur + i;
-                    LOG_I("[discover] SHA-256 K-table @0x%lx", (unsigned long)k_table_va);
-                    break;
-                }
-            }
-        }
-    }
-    if (!k_table_va) {
-        LOG_W("[discover] SHA-256 K-table not found — sign path may not be decoded");
-    }
-
-    struct Conv {
-        uint8_t bl_third;
-        uint8_t bl_fourth;
-        uint8_t ac_second;
-        const char* name;
-        bool has_fourth;
-    };
-    static const Conv CONVS[] = {
-        {0x11, 0, 0x54, "edx<-[rcx]",  false},
-        {0x10, 0, 0x54, "edx<-[rax]",  false},
-        {0x12, 0, 0x54, "edx<-[rdx]",  false},
-        {0x13, 0, 0x54, "edx<-[rbx]",  false},
-        {0x16, 0, 0x54, "edx<-[rsi]",  false},
-        {0x17, 0, 0x54, "edx<-[rdi]",  false},
-        {0x55, 0x00, 0x54, "edx<-[rbp+0]", true},
-        {0x01, 0, 0x44, "eax<-[rcx]",  false},
-        {0x00, 0, 0x44, "eax<-[rax]",  false},
-        {0x02, 0, 0x44, "eax<-[rdx]",  false},
-        {0x03, 0, 0x44, "eax<-[rbx]",  false},
-        {0x06, 0, 0x44, "eax<-[rsi]",  false},
-        {0x07, 0, 0x44, "eax<-[rdi]",  false},
-        {0x45, 0x00, 0x44, "eax<-[rbp+0]", true},
-        {0x09, 0, 0x4c, "ecx<-[rcx]",  false},
-        {0x08, 0, 0x4c, "ecx<-[rax]",  false},
-        {0x0a, 0, 0x4c, "ecx<-[rdx]",  false},
-        {0x0b, 0, 0x4c, "ecx<-[rbx]",  false},
-        {0x0e, 0, 0x4c, "ecx<-[rsi]",  false},
-        {0x0f, 0, 0x4c, "ecx<-[rdi]",  false},
-        {0x4d, 0x00, 0x4c, "ecx<-[rbp+0]", true},
-        {0x19, 0, 0x5c, "ebx<-[rcx]",  false},
-        {0x18, 0, 0x5c, "ebx<-[rax]",  false},
-        {0x1a, 0, 0x5c, "ebx<-[rdx]",  false},
-        {0x1b, 0, 0x5c, "ebx<-[rbx]",  false},
-        {0x1e, 0, 0x5c, "ebx<-[rsi]",  false},
-        {0x1f, 0, 0x5c, "ebx<-[rdi]",  false},
-        {0x5d, 0x00, 0x5c, "ebx<-[rbp+0]", true},
-    };
-    static const int N_CONVS = (int)(sizeof(CONVS)/sizeof(CONVS[0]));
-    struct Cand { uint64_t va_bl, va_ac; int conv; int dist; };
-    std::vector<Cand> cands;
-    {
-        const size_t PAGE = 4096;
-        std::vector<uint8_t> buf(PAGE + 256);
-        for (uint64_t cur = lo; cur < hi; cur += PAGE) {
-            size_t want = std::min<uint64_t>(PAGE + 256, hi - cur);
-            if (!read_tracee_mem(child, cur, buf.data(), want)) continue;
-            for (size_t i = 0; i + 3 <= want; ++i) {
-                if (buf[i] != 0x0f || buf[i+1] != 0xb6) continue;
-                int cv = -1;
-                for (int c = 0; c < N_CONVS; ++c) {
-                    if (buf[i+2] == CONVS[c].bl_third) {
-                        if (CONVS[c].has_fourth) {
-                            if (i + 3 < want && buf[i+3] == CONVS[c].bl_fourth)
-                                cv = c;
-                        } else {
-                            cv = c;
-                        }
-                        if (cv >= 0) break;
-                    }
-                }
-                if (cv < 0) continue;
-                size_t scan_lo = (i > 80) ? i - 80 : 0;
-                size_t scan_hi = std::min(want, i + 80);
-                for (size_t j = scan_lo; j + 4 <= scan_hi; ++j) {
-                    if (buf[j] == 0x89 && buf[j+1] == CONVS[cv].ac_second &&
-                        buf[j+2] == 0x24) {
-                        cands.push_back({cur + i, cur + j, cv, int(j) - int(i)});
-                    }
-                }
-            }
-        }
-    }
-    LOG_I("[discover] %zu byte_load+accumulator candidates", cands.size());
-    for (size_t i = 0; i < cands.size() && i < 500; ++i) {
-        LOG_I("[discover]   #%zu conv=%s bl@0x%lx ac@0x%lx dist=%d",
-              i, CONVS[cands[i].conv].name,
-              (unsigned long)cands[i].va_bl, (unsigned long)cands[i].va_ac,
-              cands[i].dist);
-    }
-    if (cands.empty()) return 0;
-
-    Cand best{}; bool have = false;
-    // Manual override takes top precedence (for probing new plugin versions).
-    if (const char* env_idx0 = std::getenv("BBL_CAND_IDX")) {
-        int idx = std::atoi(env_idx0);
-        if (idx >= 0 && (size_t)idx < cands.size()) {
-            best = cands[idx]; have = true;
-            LOG_I("[discover] BBL_CAND_IDX=%d forced: conv=%s bl@0x%lx ac@0x%lx dist=%d",
-                  idx, CONVS[best.conv].name, (unsigned long)best.va_bl,
-                  (unsigned long)best.va_ac, best.dist);
-        }
-    }
-    // Primary: the edx<-[rcx] modexp idiom. The byte_load->accumulator distance
-    // is ~46 on <=02.07 builds and 34 on 02.08 (differently compiled), so the
-    // window is [30,60]. Verified this still selects the same site on older
-    // builds (their first match is dist~46 either way).
-    for (auto& c : cands) {
-        if (have) break;
-        if (c.conv == 0 && c.dist >= 30 && c.dist <= 60) {
-            best = c; have = true; break;
-        }
-    }
-    if (!have && k_table_va) {
-        uint64_t best_d = UINT64_MAX;
-        for (auto& c : cands) {
-            uint64_t d = (c.va_ac > k_table_va) ? (c.va_ac - k_table_va) : (k_table_va - c.va_ac);
-            if (d < best_d) { best_d = d; best = c; have = true; }
-        }
-    }
-    const char* env_idx = std::getenv("BBL_CAND_IDX");
-    if (!have && env_idx) {
-        int idx = std::atoi(env_idx);
-        if (idx >= 0 && (size_t)idx < cands.size()) {
-            best = cands[idx];
-            have = true;
-            LOG_I("[discover] BBL_CAND_IDX=%d selected: conv=%s bl@0x%lx ac@0x%lx dist=%d",
-                  idx, CONVS[best.conv].name,
-                  (unsigned long)best.va_bl, (unsigned long)best.va_ac, best.dist);
-        } else {
-            LOG_W("[discover] BBL_CAND_IDX=%d out of range (have %zu cands)", idx, cands.size());
-        }
-    }
-    if (!have) {
-        LOG_W("[discover] no high-confidence candidate (K-table absent, no edx dist[40,60]) — "
-              "returning 0 so caller may use VersionProfile offset");
-        return 0;
-    }
-    LOG_I("[discover] CHOSEN: conv=%s bl@0x%lx ac@0x%lx dist=%d",
-          CONVS[best.conv].name,
-          (unsigned long)best.va_bl, (unsigned long)best.va_ac, best.dist);
-    if (discovered_byte_va) *discovered_byte_va = best.va_bl;
-    if (discovered_conv) *discovered_conv = best.conv;
-    return best.va_ac;
-}
-
 // ============================================================================
 // openat supervisor thread
 // ============================================================================
@@ -692,14 +521,389 @@ void openat_supervisor_thread(int notif_fd, std::atomic<bool>* stop_flag) {
     openat_supervisor_thread_fn(notif_fd, stop_flag);
 }
 
+void stop_openat_supervisor() {
+    g_notif_stop_flag.store(true, std::memory_order_relaxed);
+    if (g_notif_thread.joinable()) {
+        if (g_openat_notif_fd >= 0) {
+            close(g_openat_notif_fd);
+            g_openat_notif_fd = -1;
+        }
+        g_notif_thread.join();
+    }
+}
+
 // ============================================================================
 // drive_capture_attach
 // ============================================================================
-static std::atomic<int> g_attach_interrupted{0};
-static void attach_sigint_handler(int /*signo*/) {
-    g_attach_interrupted.store(1, std::memory_order_relaxed);
+namespace {
+
+struct StackRange {
+    uint64_t lo = 0;
+    uint64_t hi = 0;
+};
+
+static std::vector<StackRange> list_stack_ranges(pid_t pid) {
+    std::vector<StackRange> out;
+    char mp[64];
+    std::snprintf(mp, sizeof(mp), "/proc/%d/maps", (int)pid);
+    std::ifstream mf(mp);
+    if (!mf) return out;
+    std::string line;
+    while (std::getline(mf, line)) {
+        size_t dash = line.find('-');
+        size_t sp   = line.find(' ');
+        size_t sp2  = line.find(' ', sp + 1);
+        if (dash == std::string::npos || sp == std::string::npos ||
+            sp2 == std::string::npos) continue;
+        std::string perms = line.substr(sp + 1, sp2 - sp - 1);
+        if (perms != "rw-p") continue;
+        uint64_t lo = std::stoull(line.substr(0, dash), nullptr, 16);
+        uint64_t hi = std::stoull(line.substr(dash + 1, sp - dash - 1), nullptr, 16);
+        uint64_t sz = hi - lo;
+        std::string rest = line.substr(sp2 + 1);
+        if (rest.find('/') != std::string::npos) continue;
+        if (sz < 0x10000ull || sz > 0x800000ull || (sz & 0xfffull) != 0) continue;
+        out.push_back({lo, hi});
+    }
+    std::sort(out.begin(), out.end(),
+              [](const StackRange& a, const StackRange& b) { return a.lo < b.lo; });
+    return out;
 }
 
+static bool read_stack_slice(pid_t pid, const StackRange& s, uint64_t chunk,
+                             std::vector<uint8_t>& out) {
+    uint64_t sz = std::min<uint64_t>(chunk, s.hi - s.lo);
+    uint64_t start = s.hi - sz;
+    out.assign((size_t)sz, 0);
+    return read_tracee_mem(pid, start, out.data(), (size_t)sz);
+}
+
+static BIGNUM* bn_from_le256(const uint8_t* p) {
+    return BN_lebin2bn(p, 256, nullptr);
+}
+
+static std::string bn_le_key(const BIGNUM* x) {
+    uint8_t b[256];
+    if (BN_bn2lebinpad(x, b, 256) != 256) return {};
+    return std::string(reinterpret_cast<char*>(b), 256);
+}
+
+static BIGNUM* modulus_from_app_cert_pem(const std::string& pem) {
+    if (pem.empty()) return nullptr;
+    BIO* bio = BIO_new_mem_buf(pem.data(), (int)pem.size());
+    if (!bio) return nullptr;
+    X509* cert = PEM_read_bio_X509(bio, nullptr, nullptr, nullptr);
+    BIO_free(bio);
+    if (!cert) return nullptr;
+    EVP_PKEY* pk = X509_get_pubkey(cert);
+    X509_free(cert);
+    if (!pk) return nullptr;
+    BIGNUM* n = nullptr;
+#if OPENSSL_VERSION_NUMBER >= 0x30000000L
+    if (EVP_PKEY_get_bn_param(pk, "n", &n) != 1) n = nullptr;
+#else
+    const RSA* rsa = EVP_PKEY_get0_RSA(pk);
+    if (rsa) n = BN_dup(RSA_get0_n(rsa));
+#endif
+    EVP_PKEY_free(pk);
+    if (!n || BN_num_bits(n) != 2048) {
+        if (n) BN_free(n);
+        return nullptr;
+    }
+    return n;
+}
+
+static void free_bn_vector(std::vector<BIGNUM*>& v) {
+    for (BIGNUM* b : v) if (b) BN_free(b);
+    v.clear();
+}
+
+static bool find_table_base(const std::vector<BIGNUM*>& entries, const BIGNUM* N,
+                            BN_CTX* ctx, BIGNUM** out_base) {
+    *out_base = nullptr;
+    for (size_t i = 0; i < entries.size(); ++i) {
+        const BIGNUM* e = entries[i];
+        if (!e || BN_is_zero(e) || BN_is_one(e)) continue;
+        if (BN_cmp(e, N) >= 0) continue;
+        std::vector<BIGNUM*> pw(16, nullptr);
+        pw[0] = BN_new();
+        if (!pw[0]) continue;
+        BN_one(pw[0]);
+        bool ok = true;
+        for (int k = 1; k < 16; ++k) {
+            pw[k] = BN_new();
+            if (!pw[k] || !BN_mod_mul(pw[k], pw[k - 1], e, N, ctx)) { ok = false; break; }
+        }
+        if (ok) {
+            std::vector<bool> used(entries.size(), false);
+            bool all = true;
+            for (int k = 0; k < 16; ++k) {
+                bool hit = false;
+                for (size_t j = 0; j < entries.size(); ++j) {
+                    if (!used[j] && entries[j] && BN_cmp(pw[k], entries[j]) == 0) {
+                        used[j] = true;
+                        hit = true;
+                        break;
+                    }
+                }
+                if (!hit) { all = false; break; }
+            }
+            if (all) {
+                *out_base = BN_dup(e);
+                free_bn_vector(pw);
+                return *out_base != nullptr;
+            }
+        }
+        free_bn_vector(pw);
+    }
+    return false;
+}
+
+static constexpr int kMaxHiddenSquares = 20;
+static constexpr uint32_t kMaxHiddenContribution = 65535;
+
+static std::unordered_map<std::string, uint32_t>
+build_contribution_map(const BIGNUM* base, const BIGNUM* N, BN_CTX* ctx,
+                       std::vector<std::string>& invpow) {
+    std::unordered_map<std::string, uint32_t> map;
+    map.reserve((size_t)kMaxHiddenContribution + 1);
+    invpow.clear();
+    invpow.reserve((size_t)kMaxHiddenContribution + 1);
+    BIGNUM* v = BN_new();
+    BIGNUM* vi = BN_new();
+    BIGNUM* invbase = BN_new();
+    if (!v || !vi || !invbase || !BN_mod_inverse(invbase, base, N, ctx)) {
+        if (v) BN_free(v);
+        if (vi) BN_free(vi);
+        if (invbase) BN_free(invbase);
+        return map;
+    }
+    BN_one(v);
+    BN_one(vi);
+    for (uint32_t C = 0; C <= kMaxHiddenContribution; ++C) {
+        std::string key = bn_le_key(v);
+        if (!key.empty() && map.find(key) == map.end())
+            map.emplace(std::move(key), C);
+        invpow.push_back(bn_le_key(vi));
+        if (C < kMaxHiddenContribution) {
+            BN_mod_mul(v, v, base, N, ctx);
+            BN_mod_mul(vi, vi, invbase, N, ctx);
+        }
+    }
+    BN_free(v);
+    BN_free(vi);
+    BN_free(invbase);
+    return map;
+}
+
+static bool match_contribution(const BIGNUM* inv_last, const BIGNUM* y,
+                               const BIGNUM* N, BN_CTX* ctx,
+                               const std::unordered_map<std::string, uint32_t>& cmap,
+                               int* total_squares, uint32_t* contribution,
+                               BIGNUM* out_invcur) {
+    BIGNUM* invcur = BN_dup(inv_last);
+    BIGNUM* r = BN_new();
+    bool ok = false;
+    if (!invcur || !r) { if (invcur) BN_free(invcur); if (r) BN_free(r); return false; }
+    for (int k = 0; k <= kMaxHiddenSquares; ++k) {
+        if (!BN_mod_mul(r, y, invcur, N, ctx)) break;
+        std::string key = bn_le_key(r);
+        auto it = cmap.find(key);
+        if (it != cmap.end()) {
+            *total_squares = k;
+            *contribution = it->second;
+            if (out_invcur) BN_copy(out_invcur, invcur);
+            ok = true;
+            break;
+        }
+        if (k < kMaxHiddenSquares) BN_mod_sqr(invcur, invcur, N, ctx);
+    }
+    BN_free(invcur);
+    BN_free(r);
+    return ok;
+}
+
+struct DescSnapshot {
+    size_t epoch = 0;
+    uint8_t desc_bytes[10][256] = {};
+    uint32_t lo[10] = {};
+    uint32_t hi[10] = {};
+    uint8_t table[4096] = {};
+    uint8_t em[256] = {};
+    uint8_t a08[256] = {};
+    uint8_t b08[256] = {};
+};
+
+static void read_u32(const uint8_t* p, uint32_t& v) {
+    std::memcpy(&v, p, sizeof(v));
+}
+
+static bool reconstruct_share(const std::vector<std::array<uint8_t, 320>>& frames,
+                              int offset, size_t first_epoch, size_t end_epoch,
+                              const BIGNUM* N, const BIGNUM* base, const BIGNUM* final_val,
+                              BN_CTX* ctx,
+                              const std::unordered_map<std::string, uint32_t>& cmap,
+                              const std::vector<std::string>& invpow,
+                              int hi, BIGNUM** out_exp) {
+    BIGNUM* last = BN_new();
+    BIGNUM* invlast = BN_new();
+    BIGNUM* exp = BN_new();
+    BIGNUM* y = BN_new();
+    BIGNUM* invcur = BN_new();
+    BIGNUM* invc = BN_new();
+    if (!last || !invlast || !exp || !y || !invcur || !invc) {
+        if (last) BN_free(last); if (invlast) BN_free(invlast);
+        if (exp) BN_free(exp); if (y) BN_free(y);
+        if (invcur) BN_free(invcur); if (invc) BN_free(invc);
+        return false;
+    }
+    BN_one(last);
+    BN_one(invlast);
+    BN_zero(exp);
+    bool reached = false;
+    int accepted = 0;
+    bool inv_failed = false;
+    size_t last_acc_ep = first_epoch;
+    size_t max_gap_ep = 0;
+    for (size_t e = first_epoch; e <= end_epoch && e < frames.size(); ++e) {
+        const uint8_t* bytes = frames[e].data() + offset;
+        if (!BN_lebin2bn(bytes, 256, y)) continue;
+        if (BN_cmp(y, last) == 0) continue;
+        if (BN_is_zero(y) || BN_cmp(y, N) >= 0) continue;
+        int k = 0;
+        uint32_t contribution = 0;
+        if (!match_contribution(invlast, y, N, ctx, cmap, &k, &contribution, invcur)) continue;
+        BN_lshift(exp, exp, k);
+        BN_add_word(exp, contribution);
+        BN_copy(last, y);
+        ++accepted;
+        if (e - last_acc_ep > max_gap_ep) max_gap_ep = e - last_acc_ep;
+        last_acc_ep = e;
+        if (BN_cmp(y, final_val) == 0) { reached = true; break; }
+        if (contribution >= invpow.size() ||
+            !BN_lebin2bn(reinterpret_cast<const uint8_t*>(invpow[contribution].data()), 256, invc) ||
+            !BN_mod_mul(invlast, invcur, invc, N, ctx)) { inv_failed = true; break; }
+    }
+    bool anchored = false;
+    if (!reached && !inv_failed) {
+        // The final accumulator may be produced and overwritten between two
+        // samples. Close the chain from the last accepted value to the final
+        // value through the same hidden-step map.
+        int k = 0;
+        uint32_t contribution = 0;
+        if (match_contribution(invlast, final_val, N, ctx, cmap, &k, &contribution, nullptr)) {
+            BN_lshift(exp, exp, k);
+            BN_add_word(exp, contribution);
+            reached = true;
+            anchored = true;
+        }
+    }
+    bool ok = reached;
+    int verify_cmp = -1;
+    if (ok) {
+        BIGNUM* verify = BN_new();
+        BN_mod_exp(verify, base, exp, N, ctx);
+        verify_cmp = BN_cmp(verify, final_val);
+        if (verify_cmp != 0) ok = false;
+        BN_free(verify);
+        if (BN_num_bits(exp) > 4 * hi) ok = false;
+    }
+    if (ok) {
+        LOG_I("[capture] share ok: offset=%d start=%zu accepted=%d expbits=%d max_gap_ep=%zu anchored=%d hi=%d",
+              offset, first_epoch, accepted, BN_num_bits(exp), max_gap_ep,
+              anchored ? 1 : 0, hi);
+    }
+    if (!ok) {
+        LOG_W("[capture] share reconstruction failed: offset=%d delta=%d start=%zu end=%zu reached=%d anchored=%d inv_fail=%d accepted=%d expbits=%d verify_cmp=%d lastbits=%d last_ep=%zu max_gap_ep=%zu hi=%d",
+              offset, offset - 32, first_epoch, end_epoch, reached ? 1 : 0, anchored ? 1 : 0, inv_failed ? 1 : 0,
+              accepted, BN_num_bits(exp), verify_cmp, BN_num_bits(last), last_acc_ep, max_gap_ep, hi);
+    }
+    BN_free(last);
+    BN_free(invlast);
+    BN_free(y);
+    BN_free(invcur);
+    BN_free(invc);
+    if (!ok) { BN_free(exp); return false; }
+    *out_exp = exp;
+    return true;
+}
+
+static bool factor_from_private_exponent(const BIGNUM* N, const BIGNUM* d, uint32_t E,
+                                         BIGNUM** out_p, BIGNUM** out_q,
+                                         BIGNUM** out_dp, BIGNUM** out_dq) {
+    BN_CTX* ctx = BN_CTX_new();
+    BIGNUM* t = BN_new();
+    BIGNUM* x = BN_new();
+    BIGNUM* y = BN_new();
+    BIGNUM* a = BN_new();
+    BIGNUM* xm1 = BN_new();
+    BIGNUM* f = BN_new();
+    BIGNUM* one = BN_new();
+    BIGNUM* nm1 = BN_new();
+    BIGNUM* p1 = BN_new();
+    BIGNUM* q1 = BN_new();
+    BIGNUM* dp = BN_new();
+    BIGNUM* dq = BN_new();
+    BIGNUM* q = BN_new();
+    BIGNUM* prod = BN_new();
+    BN_one(one);
+    BN_copy(nm1, N);
+    BN_sub_word(nm1, 1);
+    BN_copy(t, d);
+    BN_mul_word(t, E);
+    BN_sub_word(t, 1);
+    int s = 0;
+    while (!BN_is_odd(t)) { BN_rshift1(t, t); ++s; }
+    BIGNUM* p = nullptr;
+    for (unsigned long ai = 2; ai < 200 && !p; ++ai) {
+        BN_set_word(a, ai);
+        if (!BN_mod_exp(x, a, t, N, ctx)) break;
+        if (BN_cmp(x, one) == 0 || BN_cmp(x, nm1) == 0) continue;
+        for (int r = 0; r < s; ++r) {
+            BN_mod_sqr(y, x, N, ctx);
+            if (BN_cmp(y, one) == 0) {
+                BN_copy(xm1, x);
+                BN_sub(xm1, xm1, one);
+                BN_gcd(f, xm1, N, ctx);
+                if (BN_cmp(f, one) > 0 && BN_cmp(f, N) < 0) p = BN_dup(f);
+                break;
+            }
+            if (BN_cmp(y, nm1) == 0) break;
+            BN_copy(x, y);
+        }
+    }
+    bool ok = false;
+    if (p) {
+        BN_div(q, nullptr, N, p, ctx);
+        BN_mul(prod, p, q, ctx);
+        if (BN_cmp(prod, N) == 0) {
+            BN_copy(p1, p); BN_sub_word(p1, 1);
+            BN_copy(q1, q); BN_sub_word(q1, 1);
+            BN_mod(dp, d, p1, ctx);
+            BN_mod(dq, d, q1, ctx);
+            ok = true;
+        }
+    }
+    if (ok) {
+        *out_p = p; *out_q = BN_dup(q);
+        *out_dp = BN_dup(dp); *out_dq = BN_dup(dq);
+    } else if (p) {
+        BN_free(p);
+    }
+    BN_free(t); BN_free(x); BN_free(y); BN_free(a); BN_free(xm1); BN_free(f);
+    BN_free(one); BN_free(nm1); BN_free(p1); BN_free(q1); BN_free(dp); BN_free(dq);
+    BN_free(q); BN_free(prod);
+    BN_CTX_free(ctx);
+    return ok;
+}
+
+static std::vector<uint8_t> bn_be_fixed256(const BIGNUM* x) {
+    std::vector<uint8_t> v(256, 0);
+    BN_bn2binpad(x, v.data(), 256);
+    return v;
+}
+
+}  // namespace
 
 CaptureResult drive_capture_attach(pid_t target,
                                    const std::string& plugin_path,
@@ -707,151 +911,48 @@ CaptureResult drive_capture_attach(pid_t target,
                                    bool require_bytes,
                                    const VersionProfile* ver) {
     CaptureResult R;
-    std::vector<pid_t> seized;
-
-    auto cleanup_detach = [&]() {
-        LOG_I("[attach] cleanup: detaching %zu tid(s)", seized.size());
-        for (pid_t t : seized) {
-            if (ptrace(PTRACE_INTERRUPT, t, 0, 0) < 0 && errno != ESRCH) {
-                LOG_V("[attach] cleanup PTRACE_INTERRUPT(%d): %s", t, strerror(errno));
-            }
-            int st = 0;
-            for (int i = 0; i < 100; ++i) {
-                pid_t r = waitpid(t, &st, WNOHANG | __WALL);
-                if (r == t && WIFSTOPPED(st)) break;
-                if (r < 0) break;
-                usleep(2 * 1000);
-            }
-            long off7 = DR_OFFSET + 7 * (long)sizeof(uint64_t);
-            ptrace(PTRACE_POKEUSER, t, (void*)off7, 0);
-            long off0 = DR_OFFSET + 0 * (long)sizeof(uint64_t);
-            ptrace(PTRACE_POKEUSER, t, (void*)off0, 0);
-            if (ptrace(PTRACE_DETACH, t, 0, 0) < 0 && errno != ESRCH) {
-                LOG_V("[attach] PTRACE_DETACH tid=%d: %s", t, strerror(errno));
-            }
-        }
-        pid_t tp = 0;
-        for (int i = 0; i < 50; ++i) {
-            tp = read_tracer_pid(target);
-            if (tp == 0) break;
-            usleep(10 * 1000);
-        }
-        if (tp == 0) {
-            LOG_I("[attach] /proc/%d/status TracerPid=0 (clean)", target);
-        } else {
-            LOG_E("[attach] WARNING: /proc/%d/status TracerPid=%d (NOT clean!)",
-                  target, tp);
-        }
-    };
+    (void)plugin_path;
+    (void)require_bytes;
+    (void)ver;
+    (void)timeout_s;
 
     if (kill(target, 0) != 0) {
-        LOG_E("[attach] pid %d not alive: %s", target, strerror(errno));
+        LOG_E("[capture] pid %d not alive: %s", target, strerror(errno));
         return R;
     }
 
-    struct sigaction sa{}, oldsa{};
-    sa.sa_handler = attach_sigint_handler;
-    sigemptyset(&sa.sa_mask);
-    sa.sa_flags = 0;
-    sigaction(SIGINT,  &sa, &oldsa);
-    auto restore_sigint = [&]() { sigaction(SIGINT, &oldsa, nullptr); };
-
+    // Stop any external tracer and seize the daemon so plugin threads run
+    // freely while memory is sampled from the parent process.
     {
         pid_t watchdog = read_tracer_pid(target);
         if (watchdog > 0 && watchdog != getpid()) {
-            LOG_I("[attach] VMP watchdog detected: TracerPid=%d — killing", watchdog);
+            LOG_I("[capture] stopping watchdog tracer pid=%d", watchdog);
             kill(watchdog, SIGKILL);
-            for (int i = 0; i < 100; ++i) {
-                if (read_tracer_pid(target) == 0) break;
-                usleep(10 * 1000);
-            }
-            pid_t still = read_tracer_pid(target);
-            if (still != 0) {
-                LOG_W("[attach] watchdog still tracing (TracerPid=%d) after kill — SEIZE may fail", still);
-            } else {
-                LOG_I("[attach] watchdog killed, ptrace lock released");
-            }
-        } else if (watchdog == 0) {
-            LOG_I("[attach] no watchdog (TracerPid=0)");
+            for (int i = 0; i < 100 && read_tracer_pid(target) != 0; ++i) usleep(10 * 1000);
         }
     }
-
-    long opts = PTRACE_O_TRACECLONE
-              | PTRACE_O_TRACEFORK
-              | PTRACE_O_TRACEVFORK
-              | PTRACE_O_TRACEEXIT;
-
-    LOG_I("[attach] PTRACE_SEIZE main pid %d", target);
-    if (ptrace(PTRACE_SEIZE, target, 0, (void*)opts) < 0) {
-        LOG_E("[attach] PTRACE_SEIZE pid=%d: %s", target, strerror(errno));
-        if (errno == EPERM) {
-            LOG_E("[attach] hint: check /proc/sys/kernel/yama/ptrace_scope and");
-            LOG_E("[attach]       CAP_SYS_PTRACE; may need sudo or prctl(PR_SET_PTRACER).");
+    std::vector<pid_t> seized;
+    auto seize_tid = [&](pid_t tid) -> bool {
+        if (ptrace(PTRACE_SEIZE, tid, 0, (void*)0) == 0) {
+            seized.push_back(tid);
+            return true;
         }
-        restore_sigint();
-        return R;
-    }
-    seized.push_back(target);
-
-    std::vector<pid_t> tids = enumerate_tids(target);
-    LOG_I("[attach] enumerated %zu tid(s) under /proc/%d/task", tids.size(), target);
-    for (pid_t t : tids) {
-        if (t == target) continue;
-        if (ptrace(PTRACE_SEIZE, t, 0, (void*)opts) < 0) {
-            LOG_V("[attach] SEIZE tid=%d failed (%s) — skipping", t, strerror(errno));
-            continue;
-        }
-        seized.push_back(t);
-    }
-    LOG_I("[attach] seized %zu tid(s) total", seized.size());
-
-    if (g_openat_notif_fd >= 0 && g_notif_thread.joinable()) {
-        LOG_I("[attach] openat supervisor running (notif_fd=%d)", g_openat_notif_fd);
-    } else {
-        LOG_I("[attach] openat supervisor not available");
-    }
-
-    auto stop_notif_thread = [&]() {
-        g_notif_stop_flag.store(true, std::memory_order_relaxed);
-        if (g_notif_thread.joinable()) {
-            if (g_openat_notif_fd >= 0) {
-                close(g_openat_notif_fd);
-                g_openat_notif_fd = -1;
-            }
-            g_notif_thread.join();
-        }
+        return false;
     };
-
-    PluginMapInfo M = read_plugin_map_info(target, plugin_path);
-    if (M.file_lo == 0) {
-        LOG_E("[attach] %s not found in /proc/%d/maps r-xp",
-              plugin_path.c_str(), target);
-        stop_notif_thread();
-        cleanup_detach();
-        restore_sigint();
-        return R;
-    }
-    LOG_I("[attach] libbambu r-xp file: 0x%lx-0x%lx (%.1f MB)",
-          (unsigned long)M.file_lo, (unsigned long)M.file_hi,
-          (M.file_hi - M.file_lo) / (1024.0 * 1024.0));
-    if (M.arena2_lo) {
-        LOG_I("[attach] libbambu r-xp anon arena2: 0x%lx-0x%lx (%.1f MB)",
-              (unsigned long)M.arena2_lo, (unsigned long)M.arena2_hi,
-              (M.arena2_hi - M.arena2_lo) / (1024.0 * 1024.0));
+    bool traced_ok = seize_tid(target);
+    if (traced_ok) {
+        std::vector<pid_t> tids = enumerate_tids(target);
+        for (pid_t t : tids) if (t != target) seize_tid(t);
+    } else {
+        LOG_W("[capture] PTRACE_SEIZE failed (%s); trying direct memory access",
+              strerror(errno));
     }
 
-    // Recover the conf AES key + plaintext NOW, while the plugin is guaranteed
-    // alive. Some plugin versions abort mid-capture (e.g. 02.08 std::terminate),
-    // so this must not depend on the fragile sign capture succeeding.
+    // Recover decryption material while the plugin is alive.
     R.conf_candidates = scan_for_conf_json(target, R.conf_key);
     if (!R.conf_key.empty())
-        LOG_I("[conf] recovered %d-bit conf AES key from plugin memory (early)",
+        LOG_I("[conf] recovered %d-bit conf AES key from plugin memory",
               (int)R.conf_key.size() * 8);
-
-    // Recover the debug-log AES key from plugin memory using the embedded
-    // known-plaintext oracle (log_oracle.h). Self-contained — no pre-existing
-    // debug_network_*.log.enc needed. The recovered key is the same one declog
-    // uses to decrypt those logs.
     R.log_key = scan_for_log_key(target);
     if (!R.log_key.empty())
         LOG_I("[log-key] recovered %d-bit log AES key from plugin memory",
@@ -859,235 +960,668 @@ CaptureResult drive_capture_attach(pid_t target,
     else
         LOG_W("[log-key] log AES key not found in plugin memory");
 
-    uint64_t acc_va = 0;
-    int acc_conv = 0;
-    if (const char* env_acc = std::getenv("BBL_ACC_VA")) {
-        acc_va = std::stoull(env_acc, nullptr, 0);
-        LOG_I("[attach] accumulator VA from env override: 0x%lx", (unsigned long)acc_va);
-    } else if (M.arena2_lo && M.arena2_hi > M.arena2_lo) {
-        uint64_t disc_bl = 0;
-        acc_va = discover_accumulator_pc(target, M.arena2_lo, M.arena2_hi,
-                                         nullptr, &disc_bl, &acc_conv);
-        if (acc_va) {
-            LOG_I("[attach] accumulator VA (discovered): 0x%lx (byte_load=0x%lx)",
-                  (unsigned long)acc_va, (unsigned long)disc_bl);
-        } else if (ver && ver->accumulator_offset) {
-            acc_va = M.file_lo + ver->accumulator_offset;
-            LOG_I("[attach] discovery failed; using VersionProfile offset: "
-                  "file_lo(0x%lx) + 0x%lx = 0x%lx",
-                  (unsigned long)M.file_lo,
-                  (unsigned long)ver->accumulator_offset,
-                  (unsigned long)acc_va);
-        } else {
-            acc_va = M.file_lo + version_02_05_03_63::ACCUMULATOR_OFFSET;
-            LOG_W("[attach] discovery failed; fallback to baseline offset: 0x%lx",
-                  (unsigned long)acc_va);
+    std::atomic<bool> pump_stop{false};
+    std::thread pump_thr;
+    if (!seized.empty()) {
+        pump_thr = std::thread([&]() {
+            while (!pump_stop.load(std::memory_order_relaxed)) {
+                for (;;) {
+                    int st = 0;
+                    pid_t r = waitpid(-1, &st, WNOHANG | __WALL);
+                    if (r <= 0) break;
+                    if (WIFSTOPPED(st)) {
+                        int sig = WSTOPSIG(st);
+                        unsigned event = unsigned((st >> 16) & 0xffff);
+                        ptrace(PTRACE_CONT, r, 0,
+                               (void*)(long)(event ? 0 : sig));
+                    }
+                }
+                usleep(1000);
+            }
+        });
+    }
+    auto cleanup_detach = [&]() {
+        if (R.conf_key.empty()) {
+            auto late = scan_for_conf_json(target, R.conf_key);
+            if (!late.empty()) R.conf_candidates = std::move(late);
+            if (!R.conf_key.empty())
+                LOG_I("[conf] recovered %d-bit conf AES key from plugin memory (late)",
+                      (int)R.conf_key.size() * 8);
         }
-    } else {
-        if (ver && ver->accumulator_offset) {
-            acc_va = M.file_lo + ver->accumulator_offset;
-            LOG_I("[attach] no arena2; VersionProfile acc_va=0x%lx", (unsigned long)acc_va);
-        } else {
-            acc_va = M.file_lo + version_02_05_03_63::ACCUMULATOR_OFFSET;
-            LOG_W("[attach] no arena2; baseline acc_va=0x%lx", (unsigned long)acc_va);
+        pump_stop.store(true, std::memory_order_relaxed);
+        if (pump_thr.joinable()) pump_thr.join();
+        for (pid_t t : seized) {
+            bool detached = false;
+            for (int round = 0; round < 5 && !detached; ++round) {
+                if (ptrace(PTRACE_INTERRUPT, t, 0, 0) != 0) {
+                    if (errno == ESRCH) detached = true;  // thread already gone
+                    break;
+                }
+                int st = 0;
+                bool stopped = false;
+                for (int i = 0; i < 250; ++i) {
+                    pid_t r = waitpid(t, &st, WNOHANG | __WALL);
+                    if (r == t && WIFSTOPPED(st)) { stopped = true; break; }
+                    if (r < 0) break;
+                    usleep(2 * 1000);
+                }
+                if (stopped && ptrace(PTRACE_DETACH, t, 0, 0) == 0) detached = true;
+            }
+            if (!detached)
+                LOG_W("[capture] could not detach tid=%d: %s", (int)t, strerror(errno));
+        }
+    };
+
+    BIGNUM* N = nullptr;
+    {
+        std::string pem = fake_broker_app_cert_pem();
+        if (pem.empty()) LOG_I("[capture] waiting for plugin app certificate...");
+        for (int i = 0; i < 600 && pem.empty(); ++i) {
+            usleep(50 * 1000);
+            pem = fake_broker_app_cert_pem();
+        }
+        N = modulus_from_app_cert_pem(pem);
+        if (!N) {
+            LOG_E("[capture] could not obtain RSA modulus from plugin app certificate");
+            cleanup_detach();
+            return R;
+        }
+        LOG_I("[capture] modulus from app certificate (%d bits)", BN_num_bits(N));
+    }
+    // Wait until a signing frame is active on the caller stack.
+    StackRange caller{};
+    int64_t caller_shift = 0;
+    {
+        auto try_find_caller = [&](StackRange& out) -> bool {
+            std::vector<StackRange> all_stacks = list_stack_ranges(target);
+            BN_CTX* cctx = BN_CTX_new();
+            std::vector<uint8_t> em(256), a_buf(256), b_buf(256);
+            const int64_t kScan = 64;
+            const size_t tbl_len = 4096 + 128;
+            std::vector<uint8_t> tbl(tbl_len, 0);
+            bool found = false;
+            for (const auto& stk : all_stacks) {
+                if (stk.hi < 0x8000 || stk.hi - stk.lo < 0x8000) continue;
+                uint64_t chunk = stk.hi - 0x8000;
+                uint64_t scan_start = chunk + 0x3d30 - kScan;
+                if (!read_tracee_mem(target, scan_start, tbl.data(), tbl.size())) continue;
+                for (int64_t off = 0; off <= 2 * kScan; off += 4) {
+                    bool has_one = false;
+                    for (int i = 0; i < 16 && !has_one; ++i) {
+                        const uint8_t* p = tbl.data() + (size_t)off + i * 256;
+                        if (p[0] != 1) continue;
+                        bool zero = true;
+                        for (int k = 1; k < 256; ++k) if (p[k] != 0) { zero = false; break; }
+                        if (zero) has_one = true;
+                    }
+                    if (!has_one) continue;
+                    int64_t delta = off - kScan;
+                    std::vector<BIGNUM*> ent;
+                    bool ent_ok = true;
+                    for (int i = 0; i < 16; ++i) {
+                        BIGNUM* e = bn_from_le256(tbl.data() + (size_t)off + i * 256);
+                        if (!e || BN_is_zero(e) || BN_cmp(e, N) >= 0) {
+                            if (e) BN_free(e);
+                            ent_ok = false;
+                            break;
+                        }
+                        ent.push_back(e);
+                    }
+                    BIGNUM* base = nullptr;
+                    bool base_ok = ent_ok && find_table_base(ent, N, cctx, &base);
+                    free_bn_vector(ent);
+                    if (!base_ok) continue;
+                    bool ok = read_tracee_mem(target, chunk + 0x58d0 + delta, em.data(), 256) &&
+                              read_tracee_mem(target, chunk + 0x2ad8 + delta, a_buf.data(), 256) &&
+                              read_tracee_mem(target, chunk + 0x2bd8 + delta, b_buf.data(), 256);
+                    bool match = false;
+                    if (ok) {
+                        BIGNUM* em_bn = BN_bin2bn(em.data(), 256, nullptr);
+                        BIGNUM* b08_bn = bn_from_le256(b_buf.data());
+                        BIGNUM* prod = BN_new();
+                        BN_mod_mul(prod, em_bn, b08_bn, N, cctx);
+                        match = BN_cmp(prod, base) == 0;
+                        BN_free(prod); BN_free(em_bn); BN_free(b08_bn);
+                    }
+                    BN_free(base);
+                    if (match) {
+                        out = stk;
+                        caller_shift = delta;
+                        found = true;
+                        LOG_I("[capture] caller stack hi=0x%lx lo=0x%lx size=0x%lx shift=%ld",
+                              (unsigned long)stk.hi, (unsigned long)stk.lo,
+                              (unsigned long)(stk.hi - stk.lo), (long)delta);
+                        break;
+                    }
+                }
+                if (found) break;
+            }
+            BN_CTX_free(cctx);
+            return found;
+        };
+        for (int attempt = 0; attempt < 600; ++attempt) {
+            if (try_find_caller(caller)) break;
+            usleep(100 * 1000);
+        }
+        if (caller.hi == 0) {
+            LOG_E("[capture] could not locate caller stack with active signing frame");
+            BN_free(N);
+            cleanup_detach();
+            return R;
+        }
+    }
+    const uint64_t caller_chunk = caller.hi - 0x8000;
+    const uint64_t table_va = caller_chunk + 0x3d30 + (uint64_t)caller_shift;
+    const uint64_t desc_va  = caller_chunk + 0x4d30 + (uint64_t)caller_shift;
+    const uint64_t em_va    = caller_chunk + 0x58d0 + (uint64_t)caller_shift;
+    const uint64_t a08_va   = caller_chunk + 0x2ad8 + (uint64_t)caller_shift;
+    const uint64_t b08_va   = caller_chunk + 0x2bd8 + (uint64_t)caller_shift;
+
+    // Optional diagnostic dump of the probe and sampling data.
+    const char* dump_dir_env = std::getenv("BBL_CAP_DUMP");
+    std::string dump_dir = dump_dir_env ? dump_dir_env : "";
+    std::vector<std::string> probe_log;
+    std::vector<std::array<uint8_t, 10 * 0x120>> desc_hist;
+    if (!dump_dir.empty()) {
+        desc_hist.reserve(40000);
+        if (FILE* fm = std::fopen((dump_dir + "/maps.txt").c_str(), "w")) {
+            char mp[64];
+            std::snprintf(mp, sizeof(mp), "/proc/%d/maps", (int)target);
+            std::ifstream mf(mp);
+            std::string line;
+            while (std::getline(mf, line)) std::fprintf(fm, "%s\n", line.c_str());
+            std::fprintf(fm, "# tids %zu\n", enumerate_tids(target).size());
+            std::fclose(fm);
         }
     }
 
-    const char* acc_reg_name = version_02_05_03_63::ACCUMULATOR_REG_NAME;
-    if (acc_conv >= 7 && acc_conv <= 13) acc_reg_name = "rax";
-    else if (acc_conv >= 14 && acc_conv <= 20) acc_reg_name = "rcx";
-    else if (acc_conv >= 21 && acc_conv <= 27) acc_reg_name = "rbx";
-    LOG_I("[attach] register: %s (low byte = captured dp/dq byte, conv=%d)",
-          acc_reg_name, acc_conv);
+    // ---- Probe worker thread stacks -------------------------------------
+    // Workers only run during part of each signing cycle, so a stack needs
+    // to be watched across a full cycle or more to be seen changing with a
+    // worker's large-integer profile.
+    const uint64_t PROBE_CHUNK = 0x8000;
+    const int kMinWorkerScore = 200;
+    const size_t kExpectedWorkers = 10;
+    struct CandStack { StackRange s; int best_score = -1; };
+    std::vector<CandStack> cands;
+    {
+        double probe_max_seconds = 4.0;
+        if (const char* ps = std::getenv("BBL_PROBE_SECS")) {
+            double v = std::atof(ps);
+            if (v > 0) probe_max_seconds = v;
+        }
+        std::vector<StackRange> stacks = list_stack_ranges(target);
+        std::vector<std::vector<uint8_t>> prev(stacks.size());
+        std::vector<int> best_sc(stacks.size(), 0);
+        for (size_t i = 0; i < stacks.size(); ++i)
+            read_stack_slice(target, stacks[i], PROBE_CHUNK, prev[i]);
+        auto t_probe = std::chrono::steady_clock::now();
+        int sweeps = 0;
+        for (;;) {
+            double elapsed = std::chrono::duration<double>(
+                                 std::chrono::steady_clock::now() - t_probe).count();
+            if (elapsed >= probe_max_seconds) break;
+            if (elapsed >= 0.8) {
+                size_t strong = 0;
+                for (int sc : best_sc) if (sc >= kMinWorkerScore) ++strong;
+                if (strong >= kExpectedWorkers) break;
+            }
+            if (sweeps > 0 && sweeps % 20 == 0) {
+                std::vector<StackRange> now_stacks = list_stack_ranges(target);
+                if (now_stacks.size() != stacks.size()) {
+                    stacks = std::move(now_stacks);
+                    prev.assign(stacks.size(), {});
+                    best_sc.assign(stacks.size(), 0);
+                    for (size_t i = 0; i < stacks.size(); ++i)
+                        read_stack_slice(target, stacks[i], PROBE_CHUNK, prev[i]);
+                }
+            }
+            for (size_t i = 0; i < stacks.size(); ++i) {
+                std::vector<uint8_t> cur;
+                if (!read_stack_slice(target, stacks[i], PROBE_CHUNK, cur)) continue;
+                if (cur.size() != prev[i].size()) { prev[i].swap(cur); continue; }
+                if (std::memcmp(cur.data(), prev[i].data(), cur.size()) == 0) continue;
+                int sc = 0;
+                uint64_t sz = cur.size();
+                for (uint64_t off = 0; off + 256 <= sz; off += 4) {
+                    if (std::memcmp(prev[i].data() + off, cur.data() + off, 256) == 0) continue;
+                    const uint8_t* w = cur.data() + off;
+                    if (w[255] != 0 && w[254] != 0 && w[253] != 0) {
+                        int nz = 0;
+                        for (int k = 0; k < 64; ++k)
+                            if (w[k * 4] || w[k * 4 + 1] || w[k * 4 + 2] || w[k * 4 + 3]) ++nz;
+                        if (nz >= 60) ++sc;
+                    }
+                }
+                if (sc > best_sc[i]) {
+                    best_sc[i] = sc;
+                    if (!dump_dir.empty()) {
+                        char ln[160];
+                        std::snprintf(ln, sizeof(ln), "sweep %d lo 0x%llx hi 0x%llx score %d",
+                                      sweeps, (unsigned long long)stacks[i].lo,
+                                      (unsigned long long)stacks[i].hi, sc);
+                        probe_log.push_back(ln);
+                    }
+                }
+                prev[i].swap(cur);
+            }
+            ++sweeps;
+            usleep(2000);
+        }
+        for (size_t i = 0; i < stacks.size(); ++i)
+            if (best_sc[i] >= kMinWorkerScore)
+                cands.push_back({stacks[i], best_sc[i]});
+        LOG_I("[capture] probe sweeps=%d stacks=%zu candidates=%zu",
+              sweeps, stacks.size(), cands.size());
+    }
+    std::sort(cands.begin(), cands.end(),
+              [](const CandStack& a, const CandStack& b) { return a.best_score > b.best_score; });
+    if (cands.size() > 24) cands.resize(24);
 
-    int n_armed = 0;
-    for (pid_t t : seized) {
-        if (ptrace(PTRACE_INTERRUPT, t, 0, 0) < 0) {
-            LOG_V("[attach] PTRACE_INTERRUPT tid=%d: %s", t, strerror(errno));
-            continue;
+    // ---- Locate the caller stack that holds EM, power table and slots ----
+    // ---- Record worker accumulator streams and descriptor completions ----
+    struct WorkerRec {
+        uint64_t hi = 0;
+        std::vector<std::array<uint8_t, 320>> frames;
+    };
+    std::vector<WorkerRec> recs(cands.size());
+    for (size_t i = 0; i < cands.size(); ++i) {
+        recs[i].hi = cands[i].s.hi;
+        recs[i].frames.reserve(40000);
+    }
+    std::vector<DescSnapshot> snaps;
+    snaps.reserve(8);
+    std::vector<uint8_t> descbuf(10 * 0x120, 0);
+    std::vector<uint8_t> tmp_table(4096, 0), tmp_em(256, 0), tmp_a(256, 0), tmp_b(256, 0);
+    bool prev_complete = false;
+    const double duration = 5.2;
+    const size_t snap_target = 4;
+    useconds_t interval_us = 50;
+    if (const char* su = std::getenv("BBL_SAMPLE_US")) {
+        int v = std::atoi(su);
+        if (v > 0) interval_us = (useconds_t)v;
+    }
+    const double t0 = now_s();
+    size_t epoch = 0;
+    std::vector<struct iovec> liov(recs.size() + 1), riov(recs.size() + 1);
+    while (epoch < 40000 && (now_s() - t0 < duration || snaps.size() < snap_target)) {
+        // Read the descriptor block together with the worker frames in one
+        // call, descriptor first, so a worker finishing between the two
+        // reads is still visible in the frame recorded for this epoch.
+        for (size_t ci = 0; ci < recs.size(); ++ci) {
+            recs[ci].frames.emplace_back();
+            recs[ci].frames.back().fill(0);
         }
-        int st = 0;
-        for (int i = 0; i < 50; ++i) {
-            pid_t r = waitpid(t, &st, WNOHANG | __WALL);
-            if (r == t && WIFSTOPPED(st)) break;
-            if (r < 0) break;
-            usleep(2 * 1000);
+        liov[0].iov_base = descbuf.data();
+        liov[0].iov_len = descbuf.size();
+        riov[0].iov_base = (void*)desc_va;
+        riov[0].iov_len = descbuf.size();
+        size_t want_bytes = descbuf.size();
+        for (size_t ci = 0; ci < recs.size(); ++ci) {
+            auto& fr = recs[ci].frames.back();
+            liov[ci + 1].iov_base = fr.data();
+            liov[ci + 1].iov_len = fr.size();
+            riov[ci + 1].iov_base = (void*)(recs[ci].hi - 0x17d0);
+            riov[ci + 1].iov_len = fr.size();
+            want_bytes += fr.size();
         }
-        if (!WIFSTOPPED(st)) {
-            LOG_W("[attach] tid=%d never stopped after INTERRUPT (status=0x%x)", t, st);
-            continue;
+        ssize_t got = process_vm_readv(target, liov.data(), (unsigned long)liov.size(),
+                                       riov.data(), (unsigned long)riov.size(), 0);
+        bool have_desc = got == (ssize_t)want_bytes;
+        if (!have_desc) {
+            // Fall back to individual reads if a region is unavailable.
+            have_desc = read_tracee_mem(target, desc_va, descbuf.data(), descbuf.size());
+            for (size_t ci = 0; ci < recs.size(); ++ci) {
+                auto& fr = recs[ci].frames.back();
+                if (!read_tracee_mem(target, recs[ci].hi - 0x17d0, fr.data(), fr.size()))
+                    fr.fill(0);
+            }
         }
-        if (arm_dr_on_tid(t, acc_va)) {
-            ++n_armed;
-        } else {
-            LOG_W("[attach] arm_dr_on_tid(%d, 0x%lx) failed", t, (unsigned long)acc_va);
+        if (!dump_dir.empty()) {
+            std::array<uint8_t, 10 * 0x120> d{};
+            std::memcpy(d.data(), descbuf.data(), d.size());
+            desc_hist.push_back(d);
         }
-        if (!cont_with_sig(t, 0)) {
-            LOG_W("[attach] PTRACE_CONT(tid=%d) failed after arm", t);
+        bool all_ok = false;
+        uint32_t cur_lo[10], cur_hi[10];
+        if (have_desc) {
+            all_ok = true;
+            for (int j = 0; j < 10; ++j) {
+                const uint8_t* b = descbuf.data() + j * 0x120;
+                read_u32(b + 0x10, cur_lo[j]);
+                read_u32(b + 0x14, cur_hi[j]);
+                uint32_t cnt = 0;
+                read_u32(b + 0x118, cnt);
+                if (cnt != 1 || cur_lo[j] >= 10 ||
+                    (cur_hi[j] != 128 && cur_hi[j] != 512)) {
+                    all_ok = false;
+                    break;
+                }
+            }
+        }
+        if (all_ok && !prev_complete && snaps.size() < 8) {
+            DescSnapshot ds;
+            ds.epoch = epoch;
+            bool all_read = true;
+            for (int j = 0; j < 10; ++j) {
+                const uint8_t* b = descbuf.data() + j * 0x120;
+                std::memcpy(ds.desc_bytes[j], b + 0x18, 256);
+                ds.lo[j] = cur_lo[j];
+                ds.hi[j] = cur_hi[j];
+            }
+            all_read &= read_tracee_mem(target, table_va, ds.table, sizeof(ds.table));
+            all_read &= read_tracee_mem(target, em_va, ds.em, sizeof(ds.em));
+            all_read &= read_tracee_mem(target, a08_va, ds.a08, sizeof(ds.a08));
+            all_read &= read_tracee_mem(target, b08_va, ds.b08, sizeof(ds.b08));
+            if (all_read) snaps.push_back(ds);
+        }
+        prev_complete = all_ok;
+        ++epoch;
+        usleep(interval_us);
+    }
+    LOG_I("[capture] recorded epochs=%zu candidates=%zu completions=%zu",
+          epoch, recs.size(), snaps.size());
+    if (!dump_dir.empty()) {
+        if (FILE* fm = std::fopen((dump_dir + "/meta.txt").c_str(), "w")) {
+            std::fprintf(fm, "epochs %zu\ninterval_us %u\n",
+                         epoch, (unsigned)interval_us);
+            std::fprintf(fm, "caller_lo 0x%llx\ncaller_hi 0x%llx\ncaller_shift %lld\n",
+                         (unsigned long long)caller.lo, (unsigned long long)caller.hi,
+                         (long long)caller_shift);
+            for (const auto& l : probe_log) std::fprintf(fm, "%s\n", l.c_str());
+            for (size_t i = 0; i < cands.size(); ++i)
+                std::fprintf(fm, "cand %zu lo 0x%llx hi 0x%llx score %d\n", i,
+                             (unsigned long long)cands[i].s.lo,
+                             (unsigned long long)cands[i].s.hi, cands[i].best_score);
+            for (size_t i = 0; i < recs.size(); ++i)
+                std::fprintf(fm, "rec %zu hi 0x%llx frames %zu\n", i,
+                             (unsigned long long)recs[i].hi, recs[i].frames.size());
+            for (const auto& ds : snaps)
+                std::fprintf(fm, "snap epoch %zu\n", ds.epoch);
+            std::fclose(fm);
+        }
+        if (FILE* ff = std::fopen((dump_dir + "/frames.bin").c_str(), "wb")) {
+            const std::array<uint8_t, 320> zero{};
+            for (size_t e = 0; e < epoch; ++e) {
+                for (size_t ci = 0; ci < recs.size(); ++ci) {
+                    if (e < recs[ci].frames.size())
+                        std::fwrite(recs[ci].frames[e].data(), 1, 320, ff);
+                    else
+                        std::fwrite(zero.data(), 1, 320, ff);
+                }
+            }
+            std::fclose(ff);
+        }
+        if (FILE* fd = std::fopen((dump_dir + "/desc.bin").c_str(), "wb")) {
+            for (const auto& d : desc_hist)
+                std::fwrite(d.data(), 1, d.size(), fd);
+            std::fclose(fd);
+        }
+        if (FILE* fs = std::fopen((dump_dir + "/snaps.txt").c_str(), "w")) {
+            auto hexline = [&](const char* tag, const uint8_t* p, size_t n) {
+                std::fprintf(fs, "%s ", tag);
+                for (size_t i = 0; i < n; ++i) std::fprintf(fs, "%02x", p[i]);
+                std::fprintf(fs, "\n");
+            };
+            for (const auto& ds : snaps) {
+                std::fprintf(fs, "snap epoch %zu\n", ds.epoch);
+                for (int j = 0; j < 10; ++j) {
+                    std::fprintf(fs, "slot %d lo %u hi %u\n", j, ds.lo[j], ds.hi[j]);
+                }
+                hexline("table", ds.table, sizeof(ds.table));
+                hexline("em", ds.em, sizeof(ds.em));
+                hexline("a08", ds.a08, sizeof(ds.a08));
+                hexline("b08", ds.b08, sizeof(ds.b08));
+            }
+            std::fclose(fs);
         }
     }
-    LOG_I("[attach] DR0 armed on %d/%zu tid(s)", n_armed, seized.size());
-    if (n_armed == 0) {
-        LOG_E("[attach] could not arm DR0 on any thread");
-        stop_notif_thread();
+    if (snaps.empty()) {
+        LOG_E("[capture] no completed signing cycle observed");
+        BN_free(N);
         cleanup_detach();
-        restore_sigint();
         return R;
     }
 
-    LOG_I("[attach] entering capture loop; timeout=%ds; need %d bytes",
-          timeout_s, version_02_05_03_63::TOTAL_BYTES);
-    LOG_I("[attach] (Ctrl-C triggers clean detach.)");
+    BN_CTX* ctx = BN_CTX_new();
+    bool recovered = false;
+    std::vector<uint8_t> final_p, final_q, final_dp, final_dq, final_d;
 
-    int bytes_needed = require_bytes ? version_02_05_03_63::TOTAL_BYTES : 0;
-    double deadline = now_s() + double(timeout_s);
-    int spurious_traps = 0;
-    int sentinel_count = 0;
-    std::vector<pid_t> parked_sentinels;
-
-    while ((require_bytes ? (R.stream.size() < (size_t)bytes_needed) : true)
-           && now_s() < deadline
-           && !g_attach_interrupted.load(std::memory_order_relaxed)) {
-        int st = 0;
-        pid_t r = waitpid(-1, &st, WNOHANG | __WALL);
-        if (r <= 0) { usleep(1 * 1000); continue; }
-        if (WIFEXITED(st) || WIFSIGNALED(st)) {
-            if (r == target) {
-                LOG_W("[attach] target main pid exited mid-capture (status=0x%x)", st);
+    for (const auto& ds : snaps) {
+        std::vector<BIGNUM*> entries;
+        for (int i = 0; i < 16; ++i) {
+            BIGNUM* e = bn_from_le256(ds.table + i * 256);
+            if (!e || BN_is_zero(e) || BN_cmp(e, N) >= 0) {
+                if (e) BN_free(e);
+                free_bn_vector(entries);
+                entries.clear();
                 break;
             }
-            for (auto it = seized.begin(); it != seized.end(); ++it) {
-                if (*it == r) { seized.erase(it); break; }
-            }
+            entries.push_back(e);
+        }
+        if (entries.size() != 16) {
+            LOG_W("[capture] completion epoch=%zu has invalid power table", ds.epoch);
             continue;
         }
-        if (!WIFSTOPPED(st)) continue;
-        int sig = WSTOPSIG(st);
-        int event = (st >> 16) & 0xffff;
+        BIGNUM* base = nullptr;
+        if (!find_table_base(entries, N, ctx, &base)) {
+            LOG_W("[capture] completion epoch=%zu power table has no unique base", ds.epoch);
+            free_bn_vector(entries);
+            continue;
+        }
+        free_bn_vector(entries);
 
-        if (event == PTRACE_EVENT_CLONE || event == PTRACE_EVENT_FORK ||
-            event == PTRACE_EVENT_VFORK) {
-            unsigned long new_tid_l = 0;
-            ptrace(PTRACE_GETEVENTMSG, r, 0, &new_tid_l);
-            pid_t new_tid = (pid_t)new_tid_l;
-            if (new_tid > 0) {
-                seized.push_back(new_tid);
-                LOG_V("[attach] new clone tid=%d", new_tid);
+        BIGNUM* em = BN_bin2bn(ds.em, 256, nullptr);
+        BIGNUM* a08 = bn_from_le256(ds.a08);
+        BIGNUM* b08 = bn_from_le256(ds.b08);
+        if (!em || !a08 || !b08) { BN_free(base); if(em)BN_free(em); if(a08)BN_free(a08); if(b08)BN_free(b08); continue; }
+        BIGNUM* tmp = BN_new();
+        BN_mod_mul(tmp, em, b08, N, ctx);
+        if (BN_cmp(tmp, base) != 0) {
+            LOG_W("[capture] completion epoch=%zu EM*blinding != base", ds.epoch);
+            BN_free(tmp); BN_free(em); BN_free(a08); BN_free(b08); BN_free(base);
+            continue;
+        }
+        BN_free(tmp);
+
+        std::vector<std::string> invpow;
+        auto cmap = build_contribution_map(base, N, ctx, invpow);
+        // Candidate chain starts for one accumulator stream: the most recent
+        // epochs whose value is a small power of the base, i.e. the reset
+        // state or a few steps after it, where the accumulated exponent still
+        // fits the contribution map. Starting there needs no exact reset
+        // frame. Up to three recent runs are kept since an older cycle can
+        // also look like a start.
+        auto find_starts = [&](int ci, int off, int64_t from_ep, std::vector<int64_t>& out) {
+            const auto& frames = recs[ci].frames;
+            bool in_run = false;
+            for (int64_t ep = from_ep; ep >= 0 && out.size() < 3; --ep) {
+                bool hit = false;
+                if ((size_t)ep < frames.size()) {
+                    std::string key(reinterpret_cast<const char*>(frames[(size_t)ep].data() + off), 256);
+                    hit = cmap.find(key) != cmap.end();
+                }
+                if (hit && !in_run) out.push_back(ep);
+                in_run = hit;
             }
-            cont_with_sig(r, 0);
-            continue;
-        }
-        if (event == PTRACE_EVENT_EXIT) {
-            cont_with_sig(r, 0);
-            continue;
-        }
-        if (sig == SIGSTOP) {
-            arm_dr_on_tid(r, acc_va);
-            cont_with_sig(r, 0);
-            continue;
-        }
-        if (sig == SIGTRAP) {
-            struct user_regs_struct regs{};
-            struct iovec iov{ &regs, sizeof(regs) };
-            if (ptrace(PTRACE_GETREGSET, r, (void*)NT_PRSTATUS, &iov) < 0) {
-                poke_dr(r, 6, 0);
-                cont_with_sig(r, 0);
-                continue;
+        };
+        struct SlotMap {
+            int ci = -1;
+            int off = -1;
+            size_t first = 0;
+            BIGNUM* exp = nullptr;
+        };
+        auto try_stream = [&](int ci, int off, int64_t from_ep, size_t end_ep,
+                              const BIGNUM* f, int hi, SlotMap* out) -> bool {
+            std::vector<int64_t> starts;
+            find_starts(ci, off, from_ep, starts);
+            for (int64_t e : starts) {
+                BIGNUM* ex = nullptr;
+                if (reconstruct_share(recs[ci].frames, off, (size_t)e, end_ep,
+                                      N, base, f, ctx, cmap, invpow, hi, &ex)) {
+                    if (out->exp) BN_free(out->exp);
+                    out->ci = ci;
+                    out->off = off;
+                    out->first = (size_t)e;
+                    out->exp = ex;
+                    return true;
+                }
             }
-            if (regs.rip == acc_va) {
-                uint64_t reg_val = regs.rdx;
-                if (std::strcmp(acc_reg_name, "rax") == 0) reg_val = regs.rax;
-                else if (std::strcmp(acc_reg_name, "rcx") == 0) reg_val = regs.rcx;
-                else if (std::strcmp(acc_reg_name, "rbx") == 0) reg_val = regs.rbx;
-                uint8_t lo = uint8_t(reg_val & 0xff);
-                R.stream.push_back(lo);
-                ++R.total_traps;
-                if (g_verbose && (R.stream.size() % 32 == 0 || R.stream.size() <= 4)) {
-                    LOG_V("[attach] trap #%d tid=%d %s=0x%lx byte=0x%02x stream=%zu/256",
-                          R.total_traps, r, acc_reg_name, reg_val, lo,
-                          R.stream.size());
+            return false;
+        };
+        // Locate each slot's final accumulator: one pass over the recorded
+        // frames matching all slot values at once.
+        std::vector<int> found_ci(10, -1), found_off(10, -1);
+        std::vector<int64_t> found_ep(10, -1);
+        {
+            uint64_t pref[10];
+            for (int j = 0; j < 10; ++j) std::memcpy(&pref[j], ds.desc_bytes[j], 8);
+            int remaining = 10;
+            for (size_t ep = 0; ep < epoch && remaining > 0; ++ep) {
+                for (size_t ci = 0; ci < recs.size() && remaining > 0; ++ci) {
+                    if (ep >= recs[ci].frames.size()) continue;
+                    const auto& fr = recs[ci].frames[ep];
+                    for (int off = 0; off + 256 <= 320 && remaining > 0; off += 4) {
+                        uint64_t p = 0;
+                        std::memcpy(&p, fr.data() + off, 8);
+                        for (int j = 0; j < 10; ++j) {
+                            if (found_ci[j] >= 0 || p != pref[j]) continue;
+                            if (std::memcmp(fr.data() + off, ds.desc_bytes[j], 256) == 0) {
+                                found_ci[j] = (int)ci;
+                                found_off[j] = off;
+                                found_ep[j] = (int64_t)ep;
+                                --remaining;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        std::vector<SlotMap> maps(10);
+        int map_fails = 0;
+        for (int j = 0; j < 10; ++j) {
+            BIGNUM* f = bn_from_le256(ds.desc_bytes[j]);
+            if (found_ci[j] < 0) {
+                LOG_W("[capture] completion epoch=%zu slot=%d final accumulator not captured",
+                      ds.epoch, j);
+                ++map_fails;
+            } else {
+                size_t end_ep = std::max<size_t>(ds.epoch + 2, (size_t)found_ep[j] + 2);
+                if (!try_stream(found_ci[j], found_off[j], found_ep[j], end_ep,
+                                f, (int)ds.hi[j], &maps[j])) {
+                    LOG_W("[capture] completion epoch=%zu slot=%d chain reconstruction failed from stack %d offset %d",
+                          ds.epoch, j, found_ci[j], found_off[j]);
+                    ++map_fails;
+                }
+            }
+            BN_free(f);
+            if (map_fails >= 3) {
+                LOG_W("[capture] completion epoch=%zu: %d slots failed; skipping snapshot",
+                      ds.epoch, map_fails);
+                break;
+            }
+        }
+        size_t unmapped = 0;
+        for (int j = 0; j < 10; ++j) if (maps[j].ci < 0) ++unmapped;
+        // Resolve a few remaining slots by chain reconstruction: either the
+        // final value was produced and overwritten between two samples, or
+        // the reset frame was missed. Match the remaining candidate stacks by
+        // reconstructing their chains and checking the anchored exponent
+        // against the slot's final value.
+        if (unmapped > 0 && unmapped <= 2) {
+            std::vector<bool> ci_used(recs.size(), false);
+            for (int j = 0; j < 10; ++j)
+                if (maps[j].ci >= 0) ci_used[maps[j].ci] = true;
+            for (int j = 0; j < 10; ++j) {
+                if (maps[j].ci >= 0) continue;
+                BIGNUM* f = bn_from_le256(ds.desc_bytes[j]);
+                bool done = false;
+                for (size_t ci = 0; ci < recs.size() && !done; ++ci) {
+                    if (ci_used[ci]) continue;
+                    for (int off = 0; off + 256 <= 320 && !done; off += 4) {
+                        if (try_stream((int)ci, off, (int64_t)ds.epoch, ds.epoch + 2,
+                                       f, (int)ds.hi[j], &maps[j])) {
+                            ci_used[ci] = true;
+                            done = true;
+                            LOG_I("[capture] completion epoch=%zu slot=%d matched stack %zu offset %d by chain",
+                                  ds.epoch, j, ci, off);
+                        }
+                    }
+                }
+                BN_free(f);
+            }
+        }
+        bool all_mapped = true;
+        for (int j = 0; j < 10; ++j)
+            if (maps[j].ci < 0) { all_mapped = false; break; }
+        if (!all_mapped) {
+            for (auto& m : maps) if (m.exp) BN_free(m.exp);
+            BN_free(em); BN_free(a08); BN_free(b08); BN_free(base);
+            continue;
+        }
+        LOG_I("[capture] completion epoch=%zu: all descriptor slots mapped", ds.epoch);
+
+        BIGNUM* sum = BN_new();
+        BN_zero(sum);
+        bool all_shares = true;
+        for (int j = 0; j < 10; ++j) {
+            if (!maps[j].exp) { all_shares = false; break; }
+            BN_add(sum, sum, maps[j].exp);
+            BN_free(maps[j].exp);
+            maps[j].exp = nullptr;
+        }
+
+        if (all_shares) {
+            // Verify against the signature value recovered from the caller
+            // stack: signature = product(slot powers) * unblinding factor.
+            BIGNUM* prod = BN_new();
+            BN_one(prod);
+            for (int j = 0; j < 10; ++j) {
+                BIGNUM* f = bn_from_le256(ds.desc_bytes[j]);
+                BN_mod_mul(prod, prod, f, N, ctx);
+                BN_free(f);
+            }
+            BIGNUM* sigval = BN_new();
+            BN_mod_mul(sigval, prod, a08, N, ctx);
+            BIGNUM* check = BN_new();
+            BN_mod_exp(check, em, sum, N, ctx);
+            bool valid = BN_cmp(check, sigval) == 0;
+            if (valid) {
+                BIGNUM* p = nullptr, *q = nullptr, *dp = nullptr, *dq = nullptr;
+                if (factor_from_private_exponent(N, sum, version_02_05_03_63::E_PUB,
+                                                 &p, &q, &dp, &dq)) {
+                    final_p = bn_be_fixed256(p);
+                    final_q = bn_be_fixed256(q);
+                    final_dp = bn_be_fixed256(dp);
+                    final_dq = bn_be_fixed256(dq);
+                    final_d = bn_be_fixed256(sum);
+                    R.have_exponent = true;
+                    R.N_be  = bn_be_fixed256(N);
+                    R.p_be  = final_p;
+                    R.q_be  = final_q;
+                    R.dp_be = final_dp;
+                    R.dq_be = final_dq;
+                    R.d_be  = final_d;
+                    R.ok = true;
+                    recovered = true;
+                    LOG_I("[capture] exponent shares verified (d=%d bits); modulus factored",
+                          BN_num_bits(sum));
+                    BN_free(p); BN_free(q); BN_free(dp); BN_free(dq);
+                } else {
+                    LOG_W("[capture] signature verified but modulus factoring failed");
                 }
             } else {
-                ++spurious_traps;
-                LOG_I("[attach] spurious SIGTRAP tid=%d rip=0x%lx (acc_va=0x%lx) — forwarding",
-                      r, (unsigned long)regs.rip, (unsigned long)acc_va);
-                poke_dr(r, 6, 0);
-                cont_with_sig(r, SIGTRAP);
-                continue;
+                LOG_W("[capture] signature self-check failed at epoch=%zu", ds.epoch);
             }
-            poke_dr(r, 6, 0);
-            cont_with_sig(r, 0);
-            continue;
+            BN_free(prod); BN_free(sigval); BN_free(check);
         }
-        if (sig == SIGSEGV || sig == SIGBUS) {
-            struct user_regs_struct dregs{};
-            struct iovec div{ &dregs, sizeof(dregs) };
-            unsigned long rip = 0;
-            if (ptrace(PTRACE_GETREGSET, r, (void*)NT_PRSTATUS, &div) == 0) {
-                rip = (unsigned long)dregs.rip;
-            }
-            bool sentinel = (rip >= 0xdead0000 && rip < 0xdf000000);
-            if (sentinel && r != target) {
-                bool already = false;
-                for (pid_t p : parked_sentinels) if (p == r) { already = true; break; }
-                if (!already) {
-                    parked_sentinels.push_back(r);
-                    ++sentinel_count;
-                    LOG_I("[attach] worker tid=%d hit VMP sentinel rip=0x%lx — parking",
-                          r, rip);
-                }
-                disarm_dr_on_tid(r);
-                continue;
-            }
-            LOG_V("[attach] worker SIGSEGV tid=%d rip=0x%lx — forwarding", r, rip);
-            cont_with_sig(r, sig);
-            continue;
-        }
-        if (sig != SIGSTOP && sig != SIGTRAP) {
-            LOG_I("[attach] fwd sig=%d tid=%d", sig, r);
-        }
-        cont_with_sig(r, sig);
+        BN_free(sum);
+        BN_free(em); BN_free(a08); BN_free(b08); BN_free(base);
+        if (recovered) break;
     }
 
-    if (g_attach_interrupted.load()) {
-        LOG_I("[attach] SIGINT received — detaching cleanly");
-    } else if (now_s() >= deadline) {
-        LOG_I("[attach] timeout reached; bytes=%zu traps=%d spurious=%d",
-              R.stream.size(), R.total_traps, spurious_traps);
-    } else {
-        LOG_I("[attach] capture complete: bytes=%zu traps=%d", R.stream.size(), R.total_traps);
-    }
-
-    for (pid_t p : parked_sentinels) {
-        if (ptrace(PTRACE_CONT, p, 0, (void*)SIGSEGV) < 0 && errno != ESRCH) {
-            LOG_V("[attach] un-park PTRACE_CONT(%d): %s", p, strerror(errno));
-        }
-    }
-    if (sentinel_count > 0) {
-        LOG_I("[attach] un-parked %d sentinel thread(s)", sentinel_count);
-    }
-
-    // While still SEIZED, scan the plugin's heap for the decrypted
-    // BambuNetworkEngine.conf plaintext (process_vm_readv works whether or not
-    // the threads are trap-stopped).
-    // Fallback: only re-scan at the end if the early scan came up empty and the
-    // process is still alive.
-    if (R.conf_key.empty()) {
-        auto late = scan_for_conf_json(target, R.conf_key);
-        if (!late.empty()) R.conf_candidates = std::move(late);
-        if (!R.conf_key.empty())
-            LOG_I("[conf] recovered %d-bit conf AES key from plugin memory (late)",
-                  (int)R.conf_key.size() * 8);
-    }
-
-    stop_notif_thread();
+    BN_CTX_free(ctx);
+    BN_free(N);
     cleanup_detach();
-    restore_sigint();
-
-    R.ok = R.stream.size() >= (size_t)version_02_05_03_63::TOTAL_BYTES;
-    if (R.ok) {
-        R.stream.resize(version_02_05_03_63::TOTAL_BYTES);
-        R.sign_cycles = R.total_traps / version_02_05_03_63::TOTAL_BYTES;
-    }
     return R;
 }

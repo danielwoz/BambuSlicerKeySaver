@@ -30,7 +30,9 @@ struct FakePrinterBroker {
     std::thread  thr;
     SSL_CTX*     ctx     = nullptr;
     int          srv_fd  = -1;
+    std::atomic<int> active_fd{-1};
     std::string  printer_cert_pem;
+    std::string  printer_ca_pem;
 
     bool start(const std::string& target_dev_id);
     void stop();
@@ -50,3 +52,6 @@ private:
 };
 
 bool fake_broker_wait_cert(FakePrinterBroker& b, int timeout_ms);
+
+// Latest app certificate PEM published by the plugin (thread-safe snapshot).
+std::string fake_broker_app_cert_pem();

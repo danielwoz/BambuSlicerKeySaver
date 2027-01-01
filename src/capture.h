@@ -9,7 +9,8 @@
 #include "version.h"
 
 // ===========================================================================
-// Capture module: ptrace HW-BP capture of RSA CRT bytes.
+// Capture module: recover RSA signing key material by observing the
+// networking plugin's signing workers and caller stack.
 // ===========================================================================
 
 // Result of a capture run.
@@ -18,6 +19,15 @@ struct CaptureResult {
     std::vector<uint8_t> stream;
     int total_traps = 0;
     int sign_cycles = 0;  // 256-byte chunks observed
+    // RSA key material recovered from worker exponentiation shares. Each
+    // field is a 256-byte big-endian integer (leading zero padding).
+    bool have_exponent = false;
+    std::vector<uint8_t> N_be;
+    std::vector<uint8_t> p_be;
+    std::vector<uint8_t> q_be;
+    std::vector<uint8_t> d_be;
+    std::vector<uint8_t> dp_be;
+    std::vector<uint8_t> dq_be;
     // Decrypted BambuNetworkEngine.conf JSON blob(s) recovered from the
     // plugin's writable memory while attached (see scan_for_conf_json).
     std::vector<std::string> conf_candidates;
@@ -47,8 +57,11 @@ extern std::string g_plugin_path_detect;
 
 // openat supervisor thread — called from main.cpp to start the thread.
 void openat_supervisor_thread(int notif_fd, std::atomic<bool>* stop_flag);
+// Stops and joins the supervisor thread (idempotent).
+void stop_openat_supervisor();
 
-// Main entry point: attach to an existing process and capture d-bytes.
+// Main entry point: sample an existing daemon process and recover the signing
+// exponent and RSA factors.
 CaptureResult drive_capture_attach(pid_t target,
                                    const std::string& plugin_path,
                                    int timeout_s,

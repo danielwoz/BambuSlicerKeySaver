@@ -1,8 +1,8 @@
 # BambuSlicerKeySaver
 
-A fork of [BambuStudio](https://github.com/bambulab/BambuStudio) (pinned at
-`v02.07.01.57`) whose sole purpose is to **save the slicer signing key one
-time** to disk.
+Targets the networking plugin bundled with [BambuStudio](https://github.com/bambulab/BambuStudio)
+`v02.09.02.65` (`libbambu_networking.so` 02.09.02.50). The key saver is designed
+to **save the slicer signing key one time** to disk.
 
 ## Why
 
@@ -21,15 +21,20 @@ once and caching the resulting key:
 
 This repository is not the full slicer. It is the minimal **`bambu_slicer_key_saver`**
 application: a self-contained key saver that loads the stock networking plugin,
-drives it once, captures the RSA-CRT components, and reconstructs the slicer's
-full private key. The only file retained from upstream BambuStudio is the
-bundled slicer certificate at `resources/cert/slicer_base64.cer`, which the key
-saver reads at its original location.
+drives it once, observes its signing workers, and reconstructs the slicer's
+full private key. The bundled certificate resources under `resources/cert/`
+provide the app certificate location and the printer certificate used during
+device-certificate installation.
 
-The key is **fully self-recovered**: the public modulus is reconstructed as
-`N = p·q` from the captured factors, so nothing is hardcoded and the tool is not
-tied to any version-specific modulus constant. (Pass `--modulus` to supply a
-known modulus as an optional cross-check.)
+The key is **fully self-recovered**: the signing exponent is reconstructed from
+the plugin's exponentiation shares and the public modulus is factored from that
+exponent, so nothing is hardcoded and the tool is not tied to any version-specific
+modulus constant. (Pass `--modulus` to supply a known modulus as an optional
+cross-check.)
+
+The plugin is resolved from a versioned cache (`~/.cache/bambu_slicer_key_saver/plugins/02.09.02.50/`)
+or a local BambuStudio install, and is fetched from Bambu's plugin manifest
+endpoint (`slicer/plugins/cloud=02.09.02.00`) when absent.
 
 By default the key is written to the operating system's BambuStudio user config
 directory as `slicer_key.pem` — a PKCS#1 RSA private key — alongside
@@ -40,7 +45,7 @@ directory as `slicer_key.pem` — a PKCS#1 RSA private key — alongside
 
 ```
 run.sh                     one-shot build + key-save helper
-resources/cert/            slicer_base64.cer (kept from BambuStudio, unchanged)
+resources/cert/            slicer_base64.cer, printer.cer, printer_leaf.cer
 src/                       the key saver application
   Makefile                 builds src/bambu_slicer_key_saver
   main.cpp, daemon.cpp …   key saver core
