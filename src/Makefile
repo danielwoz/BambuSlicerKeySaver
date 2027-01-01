@@ -15,11 +15,12 @@ CXXFLAGS ?= -std=c++17 -O2 -DUSE_SECCOMP_UNOTIFY -Wall -Wextra
 # shim into a self-re-exec and the daemon dlopen()s the plugin, both of which
 # need the dynamic glibc loader, so a fully -static binary would not work.
 ifdef STATIC
-# Some libcrypto.a builds (e.g. Ubuntu 24.04) reference libjitterentropy;
-# link it when the static library is installed.
+# Some libcrypto.a builds (e.g. Ubuntu 26.04 OpenSSL 3.5) reference
+# libjitterentropy and libzstd; link them when the static libraries exist.
 JITTER_LIB := $(if $(wildcard /usr/lib/*-linux-gnu/libjitterentropy.a /usr/lib64/libjitterentropy.a /usr/lib/libjitterentropy.a /usr/local/lib/libjitterentropy.a),-ljitterentropy)
+ZSTD_LIB := $(if $(wildcard /usr/lib/*-linux-gnu/libzstd.a /usr/lib64/libzstd.a /usr/lib/libzstd.a /usr/local/lib/libzstd.a),-lzstd)
 LDFLAGS  ?= -static-libstdc++ -static-libgcc \
-            -Wl,-Bstatic -lssl -lcrypto $(JITTER_LIB) -lz -Wl,-Bdynamic -lpthread -ldl
+            -Wl,-Bstatic -lssl -lcrypto -lz $(JITTER_LIB) $(ZSTD_LIB) -Wl,-Bdynamic -lpthread -ldl
 else
 LDFLAGS  ?= -lpthread -ldl -lssl -lcrypto -lz
 endif
