@@ -107,26 +107,12 @@ void ui_done(void*, int n) {
     if (h) PostMessageW(h, WM_DONE, (WPARAM)n, 0);
 }
 
-bool ui_confirm_no_printer(void*) {
-    HWND h = g_main.load(std::memory_order_acquire);
-    int r = MessageBoxW(h,
-        L"No Bambu printer was found on your network.\n\n"
-        L"The config, debug-log and app-certificate keys will still be extracted "
-        L"normally. The slicer RSA key will be attempted WITHOUT a printer \u2014 a "
-        L"slower, best-effort capture that can take several minutes and may not "
-        L"succeed every run.\n\n"
-        L"Continue?",
-        L"No printer found", MB_YESNO | MB_ICONWARNING);
-    return r == IDYES;
-}
-
 CaptureUI make_ui() {
     CaptureUI ui{};
     ui.on_result = ui_result;
     ui.on_status = ui_status;
     ui.on_progress = ui_progress;
     ui.on_done = ui_done;
-    ui.confirm_no_printer = ui_confirm_no_printer;
     ui.ctx = nullptr;
     return ui;
 }

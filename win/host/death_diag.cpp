@@ -19,6 +19,7 @@
 #include <tlhelp32.h>
 #include <psapi.h>
 #include <intrin.h>
+#include <cstdarg>
 #include <cstdio>
 #include <cstdint>
 #include <cstring>
@@ -123,21 +124,39 @@ bool fatal_code(DWORD c) {
     }
 }
 
+// Diagnostics run at process-exit and while an exception is being dispatched,
+// when the C runtime's stdio locks may already be torn down: a stdio call there
+// can fault and recurse back through these handlers. Format into a local buffer
+// and write straight to the stderr handle instead.
+static void raw_stderr(const char* s, size_t n) {
+    HANDLE h = GetStdHandle(STD_ERROR_HANDLE);
+    if (h && h != INVALID_HANDLE_VALUE) { DWORD w = 0; WriteFile(h, s, (DWORD)n, &w, nullptr); }
+}
+static void raw_printf(const char* fmt, ...) {
+    char b[2048];
+    va_list va; va_start(va, fmt);
+    int n = _vsnprintf_s(b, sizeof b, _TRUNCATE, fmt, va);
+    va_end(va);
+    if (n > 0) raw_stderr(b, (size_t)n);
+}
+
 void log_exc(const char* tag, EXCEPTION_POINTERS* ep) {
     DWORD c = ep->ExceptionRecord->ExceptionCode;
     void* rip = ep->ExceptionRecord->ExceptionAddress;
     char mod[544]; module_for(rip, mod, sizeof mod);
     if (c == EXCEPTION_ACCESS_VIOLATION && ep->ExceptionRecord->NumberParameters >= 2) {
-        std::fprintf(stderr, "[death-diag] %s %s code=0x%08lX rip=%p (%s) %s addr=%p\n",
-                     tag, code_name(c), (unsigned long)c, rip, mod,
-                     ep->ExceptionRecord->ExceptionInformation[0] ? "WRITE" : "READ",
-                     (void*)ep->ExceptionRecord->ExceptionInformation[1]);
+        raw_printf("[death-diag] %s %s code=0x%08lX rip=%p (%s) %s addr=%p\n",
+                   tag, code_name(c), (unsigned long)c, rip, mod,
+                   ep->ExceptionRecord->ExceptionInformation[0] ? "WRITE" : "READ",
+                   (void*)ep->ExceptionRecord->ExceptionInformation[1]);
     } else {
-        std::fprintf(stderr, "[death-diag] %s %s code=0x%08lX rip=%p (%s)\n",
-                     tag, code_name(c), (unsigned long)c, rip, mod);
+        raw_printf("[death-diag] %s %s code=0x%08lX rip=%p (%s)\n",
+                   tag, code_name(c), (unsigned long)c, rip, mod);
     }
-    std::fflush(stderr);
 }
+
+// Re-entrancy guard: never run the logging code from inside itself.
+static thread_local bool t_in_diag = false;
 
 LONG CALLBACK diag_veh(EXCEPTION_POINTERS* ep) {
     DWORD c = ep->ExceptionRecord->ExceptionCode;
@@ -145,12 +164,19 @@ LONG CALLBACK diag_veh(EXCEPTION_POINTERS* ep) {
         c == kDbgPrint || c == kDbgPrintW || c == kMsgWait)
         return EXCEPTION_CONTINUE_SEARCH;
     if (!fatal_code(c)) return EXCEPTION_CONTINUE_SEARCH;
+    if (t_in_diag) return EXCEPTION_CONTINUE_SEARCH;
+    t_in_diag = true;
     if (InterlockedIncrement(&g_logged) <= 200) log_exc("FIRST-CHANCE", ep);
+    t_in_diag = false;
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
 LONG WINAPI diag_uef(EXCEPTION_POINTERS* ep) {
-    log_exc("*** UNHANDLED (terminating, WER suppressed)", ep);
+    if (!t_in_diag) {
+        t_in_diag = true;
+        log_exc("*** UNHANDLED (terminating, WER suppressed)", ep);
+        t_in_diag = false;
+    }
     return EXCEPTION_EXECUTE_HANDLER;
 }
 
@@ -176,25 +202,21 @@ RtlExitUserProcess_t o_RtlExitUserProcess = nullptr;
 
 void log_exit(const char* fn, void* caller, unsigned long status) {
     char mod[544]; module_for(caller, mod, sizeof mod);
-    std::fprintf(stderr,
-        "[death-diag] *** PROCESS-EXIT: %s(status=0x%lX) called from %p (%s)\n",
-        fn, status, caller, mod);
+    raw_printf("[death-diag] *** PROCESS-EXIT: %s(status=0x%lX) called from %p (%s)\n",
+               fn, status, caller, mod);
     // Full backtrace: reveals the original ExitProcess caller (and whether it
     // sits in a private arena).
     void* frames[24];
     USHORT n = CaptureStackBackTrace(0, 24, frames, nullptr);
     for (USHORT i = 0; i < n; ++i) {
         char m[544]; module_for(frames[i], m, sizeof m);
-        std::fprintf(stderr, "[death-diag]     frame[%2u] %p  %s\n", i, frames[i], m);
+        raw_printf("[death-diag]     frame[%2u] %p  %s\n", i, frames[i], m);
         if (!g_studio_seed && std::strncmp(m, "bambu-studio", 12) == 0) g_studio_seed = frames[i];
     }
-    std::fflush(stderr);
 }
 
 void park_watchdog(const char* fn) {
-    std::fprintf(stderr,
-        "[death-diag] intercepted %s self-exit from plugin thread; parking thread, process continues\n", fn);
-    std::fflush(stderr);
+    raw_printf("[death-diag] intercepted %s self-exit from plugin thread; parking thread, process continues\n", fn);
     for (;;) Sleep(1000000);   // park the exiting thread forever
 }
 
@@ -214,8 +236,10 @@ BOOL WINAPI hk_TerminateProcess(HANDLE h, UINT code) {
             g_host_terminating = true;   // direct host exit; skip diagnostic logging/Parking
             return o_TerminateProcess(h, code);
         }
-        log_exit("TerminateProcess", _ReturnAddress(), code);
-        if (g_park_all || (g_block && exit_is_watchdog())) park_watchdog("TerminateProcess");
+        if (g_park_all || (g_block && exit_is_watchdog())) {
+            log_exit("TerminateProcess", _ReturnAddress(), code);
+            park_watchdog("TerminateProcess");
+        }
     }
     return o_TerminateProcess(h, code);
 }
@@ -223,17 +247,21 @@ LONG NTAPI hk_NtTerminateProcess(HANDLE h, LONG status) {
     bool self = (h == GetCurrentProcess() || h == (HANDLE)-1);
     if (self) {
         if (g_host_terminating) return o_NtTerminateProcess(h, status);
-        log_exit("NtTerminateProcess", _ReturnAddress(), (unsigned long)status);
-        if (g_park_all || (g_block && exit_is_watchdog())) park_watchdog("NtTerminateProcess");
+        if (g_park_all || (g_block && exit_is_watchdog())) {
+            log_exit("NtTerminateProcess", _ReturnAddress(), (unsigned long)status);
+            park_watchdog("NtTerminateProcess");
+        }
     }
     return o_NtTerminateProcess(h, status);
 }
 VOID NTAPI hk_RtlExitUserProcess(ULONG status) {
-    log_exit("RtlExitUserProcess", _ReturnAddress(), status);
+    // A plugin-originated exit is the only case this hook reports/blocks; the
+    // host's own normal exit goes straight through (the C runtime is already
+    // shutting down there, so nothing should run on that path).
     if (g_park_all || exit_is_watchdog()) {
+        log_exit("RtlExitUserProcess", _ReturnAddress(), status);
         g_wd_start = thread_start_addr(GetCurrentThread());
-        std::fprintf(stderr, "[death-diag] exiting thread Win32-start = %p\n", (void*)g_wd_start);
-        std::fflush(stderr);
+        raw_printf("[death-diag] exiting thread Win32-start = %p\n", (void*)g_wd_start);
         if (g_block || g_park_all) park_watchdog("RtlExitUserProcess");
     }
     o_RtlExitUserProcess(status);

@@ -57,10 +57,9 @@ src/                       the key saver application
 
 ## Platform support
 
-⚠️ **Only Linux has been tested so far.** The build, the runtime shims, and the
-key-extraction path have only been exercised on Linux. The Windows and macOS
-config-directory locations are wired up but unverified — getting the key saver
-running on those platforms is expected to need further work.
+Linux and Windows (x86-64) are supported. The Windows build lives under `win/`
+and uses the same exponent-share capture approach as the Linux tool (see
+`win/README.md`).
 
 ## Build & run (Linux)
 

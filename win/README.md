@@ -98,6 +98,7 @@ Other modes:
 | `bambu_slicer_key_saver.exe --from-disk` | Re-read and re-validate a **previously extracted** key cached at `%APPDATA%\BambuStudio\slicer_key.pem`. This reuses a prior capture's result — it is not a fresh extraction, and the file is not provisioned by BambuStudio. |
 | `bambu_slicer_key_saver.exe --capture-selftest` | Offline reconstruction self-test (no plugin). |
 | `bambu_slicer_key_saver.exe --fetch-plugin --plugin-version <v>` | Explicitly download a plugin build into the local cache (auto-capture downloads the supported build automatically). |
+| `bambu_slicer_key_saver.exe --auto` | Slicer RSA key only (printer-free exponent-share capture in retry loop; same mechanism as the `--auto-capture` slicer stage). |
 | `bambu_slicer_key_saver.exe --exp-capture ...` | Printer-free in-process exponent-share capture (see above). |
 | `bambu_slicer_key_saver.exe --calibrate-step-us` | Find the stepper sampling window (`BBL_HOOK_STEP_US`) that reliably reconstructs all ten shares on this machine. Runs a fresh `--exp-capture` trial per candidate window and reports `ok/total` per value plus a recommendation. Tune with `--step-us-list <csv>`, `--cal-rounds <n>`, `--exp-secs <n>`. On a fast CPU the default 20 µs window can span more than the reconstructor's `max_k`, dropping a chain; set the recommended value via `set BBL_HOOK_STEP_US=<n>` before capturing. |
 | `bambu_slicer_key_saver.exe --app-cert-file <pem>` | Supply a public app certificate PEM for `--exp-capture` when the plugin profile does not publish one. |

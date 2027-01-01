@@ -72,20 +72,13 @@ if(WIN32)
 
   add_executable(bambu_host
     host/main.cpp
-    host/known_scan.cpp
     host/plugin_fetch.cpp
     host/bambu_locate.cpp
     host/logkey.cpp
     host/verdict_flip.cpp
-    host/cloud_tap.cpp
-    host/rng_tap.cpp
     host/aes_tap.cpp
-    host/blob_decode.cpp
     host/instr_cb.cpp
-    host/app_key_sweep.cpp
     host/death_diag.cpp
-    host/dump_regions.cpp
-    host/lan_discover.cpp
     host/expshare.cpp
     host/app_cert_fetch.cpp
     host/obn_http_winhttp.cpp
@@ -117,12 +110,4 @@ if(WIN32)
   target_include_directories(declog PRIVATE ${SRC})
   target_link_libraries(declog PRIVATE bcrypt)
 
-  # ---------------------------------------------------------------------------
-  # app_key_selftest: OFFLINE round-trip for app_key_sweep -- recover p,q from
-  # raw memory buffers given a caller-supplied RSA-2048 modulus (the cloud "app
-  # key"). Synthetic key, no plugin. Own main(). Separate from bambu_host so its
-  # source list never touches the live-capture host target.
-  add_executable(app_key_selftest host/app_key_sweep.cpp host/app_key_selftest.cpp)
-  target_include_directories(app_key_selftest PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${SRC})
-  target_link_libraries(app_key_selftest PRIVATE keysaver_core)
 endif()

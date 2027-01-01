@@ -15,10 +15,6 @@ struct CaptureUI {
     // exceeded it. Null => no progress updates.
     void (*on_progress)(void* ctx, int percent, int elapsed_sec, int normal_sec,
                         bool over_normal);
-    // No Bambu printer was found on the LAN (the slicer RSA key needs one; the
-    // other keys do not). Return true to continue with the remaining keys, false
-    // to abort. Null => continue by default (console behaviour).
-    bool (*confirm_no_printer)(void* ctx);
     // Whole run finished; artifacts_ok = how many of the four succeeded.
     void (*on_done)(void* ctx, int artifacts_ok);
     void* ctx;

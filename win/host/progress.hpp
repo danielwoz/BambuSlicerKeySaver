@@ -26,7 +26,7 @@ struct StageBudget {
 
 inline constexpr int kStageCount = 5;
 inline constexpr std::array<StageBudget, kStageCount> kStages{{
-    {"Checking BambuStudio setup and discovering printers\u2026", 15, 30},
+    {"Checking BambuStudio setup\u2026", 15, 30},
     {"Recovering config AES key (network_engine.key)\u2026", 15, 30},
     {"Recovering debug-log AES key\u2026", 15, 30},
     {"Fetching cloud app certificate\u2026", 20, 40},
