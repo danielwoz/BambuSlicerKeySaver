@@ -48,7 +48,13 @@ jobs:
           cp src/bambu_slicer_key_saver dist/
           [ -f src/bambu_conf_decrypt ] && cp src/bambu_conf_decrypt dist/ || true
           [ -f src/declog ] && cp src/declog dist/ || true
-          tar -czf dist/bambu_slicer_key_saver-linux-x86_64.tar.gz -C src bambu_slicer_key_saver
+          # Tarball ships the cert resources the binary looks for under
+          # resources/cert next to the executable.
+          stage=$(mktemp -d)
+          cp src/bambu_slicer_key_saver "$stage/"
+          mkdir -p "$stage/resources/cert"
+          cp resources/cert/*.cer "$stage/resources/cert/"
+          tar -czf dist/bambu_slicer_key_saver-linux-x86_64.tar.gz -C "$stage" bambu_slicer_key_saver resources
 
       - uses: actions/upload-artifact@v4
         with:
@@ -86,6 +92,10 @@ jobs:
           Copy-Item "$bin/bambu_slicer_key_saver.exe" dist/pkg/ -ErrorAction SilentlyContinue
           Copy-Item "$bin/declog.exe"                 dist/pkg/ -ErrorAction SilentlyContinue
           Copy-Item "win/README-windows.txt"          dist/pkg/README.txt -ErrorAction SilentlyContinue
+
+          # Certificate resources the exe looks for under resources\cert.
+          New-Item -ItemType Directory -Force dist/pkg/resources/cert | Out-Null
+          Copy-Item "resources/cert/*.cer" dist/pkg/resources/cert/
 
           # Bundle the OpenSSL runtime DLLs the host links (TLS for the in-process
           # broker + libcrypto) so it runs on a clean machine with no OpenSSL install.
