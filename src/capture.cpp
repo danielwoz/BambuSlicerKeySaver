@@ -1036,8 +1036,11 @@ CaptureResult drive_capture_attach(pid_t target,
             std::vector<StackRange> all_stacks = list_stack_ranges(target);
             BN_CTX* cctx = BN_CTX_new();
             std::vector<uint8_t> em(256), a_buf(256), b_buf(256);
-            const int64_t kScan = 64;
-            const size_t tbl_len = 4096 + 128;
+            // Search a window around the expected caller-frame offset: the
+            // signing frame depth depends on the caller build, so allow a few
+            // hundred bytes of drift.
+            const int64_t kScan = 1024;
+            const size_t tbl_len = 4096 + (size_t)(2 * kScan);
             std::vector<uint8_t> tbl(tbl_len, 0);
             bool found = false;
             for (const auto& stk : all_stacks) {
