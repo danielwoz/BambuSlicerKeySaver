@@ -2011,7 +2011,7 @@ int main(int argc, char** argv) {
         cfg.extra_http_headers = {
             {"X-BBL-Client-Name",    "BambuStudio"},
             {"X-BBL-Client-Type",    "slicer"},
-            {"X-BBL-Client-Version", env_or("BBL_CLIENT_VERSION", "02.07.01.57")},
+            {"X-BBL-Client-Version", env_or("BBL_CLIENT_VERSION", "02.09.02.65")},
             {"X-BBL-Device-ID",      env_or("BBL_DEVICE_ID", "887b3544-9221-4b48-9838-cc01c35e6e8d")},
             {"X-BBL-Language",       env_or("BBL_LANGUAGE", "en-US")},
             {"X-BBL-OS-Type",        env_or("BBL_OS_TYPE", "windows")},
