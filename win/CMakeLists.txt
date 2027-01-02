@@ -10,9 +10,9 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
 endif()
 
 if(MSVC)
-  # Static C++ runtime: the bundled OpenSSL is linked statically, so a static CRT
-  # keeps the executable free of external runtime DLLs and avoids CRT-linkage
-  # mismatches against those static libraries.
+  # Static C++ runtime: the release bundles the OpenSSL DLLs beside the
+  # executable, so a static CRT keeps the binary free of VC runtime DLLs and
+  # avoids CRT-linkage mismatches against the static libraries it links.
   set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded")
   # /utf-8: treat sources as UTF-8 and use UTF-8 as the narrow execution charset,
   # so the GUI's literal check/arrow glyphs and status text encode correctly.

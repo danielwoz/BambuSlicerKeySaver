@@ -61,15 +61,17 @@ slicer_key.20270102.pem, before the new key replaces it.
 NOTES
 -----
 
-* This is a single self-contained executable: OpenSSL and the C++ runtime are
-  linked statically, so no extra DLLs or resources folder travel with it. It
-  finds everything else on the machine or downloads it: the signed Bambu Studio
-  binaries and certificates come from your installed (or downloaded portable)
-  Bambu Studio, and the supported network plugin is downloaded and cached on
-  first run. The downloads use the system curl and tar (shipped with Windows
-  10+). First run therefore needs network access. (One small public printer
-  certificate that Bambu Studio does not ship, and that cannot be downloaded,
-  is the single piece carried inside the executable.)
+* Keep the folder together: run bambu_slicer_key_saver.exe from the extracted
+  folder, with the bundled OpenSSL DLLs (libssl-*.dll, libcrypto-*.dll) and the
+  resources\cert files beside it. The C++ runtime is linked statically, so no
+  Visual C++ redistributable is needed. It finds the rest on the machine or
+  downloads it: the signed Bambu Studio binaries and certificates come from
+  your installed (or downloaded portable) Bambu Studio, and the supported
+  network plugin is downloaded and cached on first run. The downloads use the
+  system curl and tar (shipped with Windows 10+). First run therefore needs
+  network access. (One small public printer certificate that Bambu Studio does
+  not ship, and that cannot be downloaded, is embedded in the executable as a
+  fallback; resources\cert\printer_leaf.cer overrides it.)
 * Windows Defender or other antivirus may flag the tool because it reads
   another process's memory; allow it if prompted.
 * These are YOUR OWN keys from YOUR installation. Keep the output files

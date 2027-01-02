@@ -57,11 +57,13 @@ it, so it works regardless of what is installed:
 - **Network plugin** (`02.09.02.50`) downloaded from the Bambu CDN when it is
   missing or the installed copy is a different build.
 
-Downloads use the system `curl` and `tar` (shipped with Windows 10+). The
-executable links OpenSSL and the C++ runtime statically, so no extra DLLs ship
-alongside it. The one exception to "find or download it" is a small public
-printer leaf certificate that Bambu Studio does not ship and that cannot be
-downloaded; it is embedded in the executable (overridden by an external
+Downloads use the system `curl` and `tar` (shipped with Windows 10+). OpenSSL
+is linked dynamically: the release zip bundles `libssl-*.dll` and
+`libcrypto-*.dll` alongside the executable and also ships the `resources\cert\`
+files it looks for next to it. The C++ runtime is linked statically, so no
+Visual C++ redistributable is needed. One small public printer leaf certificate
+that Bambu Studio does not ship and that cannot be downloaded is also embedded
+in the executable as a fallback (overridden by an external
 `resources\cert\printer_leaf.cer` if present):
 
 ```sh
