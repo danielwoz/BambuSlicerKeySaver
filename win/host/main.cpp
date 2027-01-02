@@ -290,9 +290,9 @@ static bbl::BambuStudio resolve_bambu(bool allow_download,
     return b;
 }
 
-// Terminate every process with image name `image` except our own PID. --auto uses
-// this to clear stragglers (previous worker + broker) so each attempt starts clean
-// (each attempt wants a fresh plugin map).
+// Terminate every process with image name `image` except our own PID. The capture
+// supervisor uses this to clear stragglers (previous worker + broker) so each
+// attempt starts clean (each attempt wants a fresh plugin map).
 void kill_by_name(const char* image) {
     DWORD self = GetCurrentProcessId();
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
@@ -458,112 +458,78 @@ static std::string unsupported_plugin_version_in_log(const std::string& path) {
     return s.substr(pos, (end == std::string::npos ? s.size() : end) - pos);
 }
 
-// --auto: printer-free slicer RSA key only. Runs the same exponent-share
-// capture as --auto-capture's slicer stage (no printer, no cloud session) in
-// fresh worker processes until one attempt lands, then writes
-// slicer_key.txt / slicer_key.pem / slicer_pubkey.pem next to the program.
-int run_auto(int argc, char** argv, const std::string& ed) {
-    bbl_progress::ProgressTracker progress(nullptr, true);
-    progress.begin(0);
-    std::string plugin = resolve_plugin_path(
-        argc, argv, true, [&](std::uint64_t, std::uint64_t) { progress.tick(); });
-    if (plugin.empty() || !exists(plugin)) {
-        std::fprintf(stderr, "[auto] could not obtain supported network plugin %s\n",
-                     plugin_source::kVersion);
-        return 2;
-    }
-    // Genuine signed Bambu Studio binaries/certificates (or the downloaded
-    // portable package) for the plugin's host verification.
-    bbl::BambuStudio bambu = resolve_bambu(/*allow_download=*/true);
-    std::string cert;
-    if (const char* c = arg_value(argc, argv, "--cert-dir", nullptr))
-        if (c[0] && exists(std::string(c) + "\\slicer_base64.cer")) cert = c;
-    if (cert.empty() && !bambu.cert_dir.empty() &&
-        exists(bambu.cert_dir + "\\slicer_base64.cer")) cert = bambu.cert_dir;
-    if (cert.empty()) {
-        std::string cf = find_up(ed, "resources\\cert\\slicer_base64.cer", 6);
-        if (cf.empty()) cf = find_up(ed, "win\\resources\\cert\\slicer_base64.cer", 6);
-        if (!cf.empty()) cert = cf.substr(0, cf.find_last_of("\\/"));
-    }
-    if (cert.empty()) {
-        std::fprintf(stderr, "[auto] no certificate resources found "
-                             "(install Bambu Studio or pass --cert-dir)\n");
-        return 2;
-    }
-    const char* dev = arg_value(argc, argv, "--dev-id", "");
-    std::string dev_auto;
-    if (!dev[0]) {
-        dev_auto = bbl_config::detect_last_machine();
-        if (!dev_auto.empty()) dev = dev_auto.c_str();
-    }
-    if (!dev[0]) dev = "0000000000000";   // the in-process broker accepts any id
-    std::string base = arg_value(argc, argv, "--work-dir", "");
-    if (base.empty()) base = ed + "\\auto";
-    base = abspath(base);
-    CreateDirectoryA(base.c_str(), nullptr);
-    std::string out_final = arg_value(argc, argv, "--out", "");
-    if (out_final.empty()) out_final = ed + "\\slicer_key.txt";
-    out_final = abspath(out_final);
-    std::string out_dir = out_final.substr(0, out_final.find_last_of("\\/"));
-    const int max_runs = std::atoi(arg_value(argc, argv, "--attempts", "6"));
-
-    char self[MAX_PATH] = {0};
-    GetModuleFileNameA(nullptr, self, sizeof self);
-    const std::string self_q = "\"" + std::string(self) + "\"";
-    const std::string plug_q = " --plugin \"" + plugin + "\"";
-    const std::string cert_q = " --cert-dir \"" + cert + "\"";
-
-    // Survival env inherited by every worker: the capture worker parks its own
-    // exiting thread so the supervisor controls teardown (see run_worker).
-    SetEnvironmentVariableA("BBL_BLOCK_WATCHDOG", "1");
-    SetEnvironmentVariableA("BBL_PARK_ALL", "1");
-    SetEnvironmentVariableA("BBL_NO_FREEZE", "1");
-    SetEnvironmentVariableA("BBL_REARM_MS", "50");
-    SetEnvironmentVariableA("BBL_GATE_REGION_MB", "4");
-
-    progress.complete(0);
-    progress.begin(4);
-    std::fprintf(stderr, "[auto] printer-free exponent-share capture of the slicer RSA key\n");
-    bool ok = false;
-    std::string unsupported_ver;
-    for (int i = 1; i <= max_runs && !ok && unsupported_ver.empty(); ++i) {
-        kill_by_name("fake_broker2.exe"); Sleep(300);
-        std::string work = base + "\\pfree_" + std::to_string(i);
-        CreateDirectoryA(work.c_str(), nullptr);
-        std::string out = work + "\\live_key.txt";
-        std::string cmd = self_q + plug_q + " --dev-id " + dev + cert_q
-            + " --work-dir \"" + work + "\" --out \"" + out + "\""
-            + " --exp-secs 120 --exp-capture";
-        std::fprintf(stderr, "[auto] attempt %d/%d\n", i, max_runs);
-        run_worker(cmd, work, work + "\\cap.err", 180000, out, [&]() { progress.tick(); });
-        if (exists(out)) {
-            CopyFileA(out.c_str(), out_final.c_str(), FALSE);
-            CopyFileA((work + "\\slicer_key.pem").c_str(),
-                      (out_dir + "\\slicer_key.pem").c_str(), FALSE);
-            CopyFileA((work + "\\slicer_pubkey.pem").c_str(),
-                      (out_dir + "\\slicer_pubkey.pem").c_str(), FALSE);
-            ok = true;
-            std::fprintf(stderr, "[auto] *** SLICER KEY CAPTURED -> %s ***\n", out_final.c_str());
-        } else {
-            unsupported_ver = unsupported_plugin_version_in_log(work + "\\cap.err");
-            if (!unsupported_ver.empty())
-                std::fprintf(stderr, "[auto] unsupported plugin version %s (need %s)\n",
-                             unsupported_ver.c_str(), plugin_source::kVersion);
-            else
-                std::fprintf(stderr, "[auto] attempt %d: no key; retrying\n", i);
-        }
-    }
-    kill_by_name("fake_broker2.exe");
-    if (ok) progress.complete(4);
-    progress.finish();
-    return ok ? 0 : 1;
+// ---- Key output publishing -------------------------------------------------
+// A recovered key is written into the save location. When a file for that key
+// already exists there, the newly recovered bytes are compared with the old
+// file: identical content is just rewritten, and a different key first keeps
+// the old file as a dated backup ("<name>.<YYYYMMDD><ext>", with "-2", "-3"...
+// on same-day collisions) so a previous extraction is never silently lost.
+static bool read_bytes_file(const std::string& path, std::string& out) {
+    out.clear();
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) return false;
+    char b[8192]; size_t n;
+    while ((n = std::fread(b, 1, sizeof b, f)) > 0) out.append(b, n);
+    std::fclose(f);
+    return true;
 }
 
-// --auto-capture: fully auto-configuring supervisor. Uses the login BambuStudio
-// already stores and produces all four artifacts with zero manual
-// configuration and no printer: the config + debug-log AES keys (blind, from
-// the running plugin), the cloud app cert (via get_app_cert), and the slicer
-// RSA key (printer-free exponent-share capture).
+static std::string dated_backup_path(const std::string& path, const std::string& old_bytes) {
+    SYSTEMTIME st{};
+    GetLocalTime(&st);
+    char date[16];
+    std::snprintf(date, sizeof date, "%04d%02d%02d", st.wYear, st.wMonth, st.wDay);
+    size_t slash = path.find_last_of("\\/");
+    size_t dot = path.find_last_of('.');
+    std::string stem = path, ext;
+    if (dot != std::string::npos && (slash == std::string::npos || dot > slash)) {
+        stem = path.substr(0, dot);
+        ext = path.substr(dot);
+    }
+    for (int n = 1; n < 1000; ++n) {
+        std::string cand = stem + "." + date
+                         + (n == 1 ? std::string() : "-" + std::to_string(n)) + ext;
+        std::string have;
+        if (!read_bytes_file(cand, have) || have == old_bytes) return cand;
+    }
+    return stem + "." + date + ext;
+}
+
+// Keep a dated copy of the file at `dst` when its content differs from `new_bytes`.
+static void backup_old_key_file(const std::string& dst, const std::string& new_bytes) {
+    std::string oldb;
+    if (!read_bytes_file(dst, oldb) || oldb == new_bytes) return;
+    std::string bak = dated_backup_path(dst, oldb);
+    if (CopyFileA(dst.c_str(), bak.c_str(), FALSE))
+        std::fprintf(stderr, "[auto-capture] previous key backed up -> %s\n", bak.c_str());
+    else
+        std::fprintf(stderr, "[auto-capture] could not back up previous key %s (err=%lu)\n",
+                     dst.c_str(), GetLastError());
+}
+
+// Publish `src` to `dst`, backing up the old `dst` first when the new key differs.
+static bool publish_key_file(const std::string& src, const std::string& dst) {
+    std::string newb;
+    if (!read_bytes_file(src, newb)) return false;
+    backup_old_key_file(dst, newb);
+    return CopyFileA(src.c_str(), dst.c_str(), FALSE) != 0;
+}
+
+// Same compare-and-back-up rule for key material held in memory.
+static bool write_key_file(const std::string& dst, const std::string& data) {
+    backup_old_key_file(dst, data);
+    FILE* f = std::fopen(dst.c_str(), "wb");
+    if (!f) return false;
+    if (!data.empty()) std::fwrite(data.data(), 1, data.size(), f);
+    std::fclose(f);
+    return true;
+}
+
+// Full capture (the default action, both in the GUI and on the console). Uses
+// the login BambuStudio already stores and produces all four artifacts with no
+// manual configuration and no printer: the config + debug-log AES keys (blind,
+// from the running plugin), the cloud app cert (via get_app_cert), and the
+// slicer RSA key (printer-free exponent-share capture).
 int run_auto_capture(int argc, char** argv, const std::string& ed, const CaptureUI* ui) {
     // Optional UI hooks (GUI); no-ops when ui is null (console).
     auto ui_status = [&](const char* t) { if (ui && ui->on_status) ui->on_status(ui->ctx, t); };
@@ -669,12 +635,14 @@ int run_auto_capture(int argc, char** argv, const std::string& ed, const Capture
     {
         kill_by_name("fake_broker2.exe"); Sleep(300);
         std::string work = base + "\\cfgkey"; CreateDirectoryA(work.c_str(), nullptr);
+        std::string cfg_tmp = work + "\\config_key.txt";
+        DeleteFileA(cfg_tmp.c_str());   // a leftover must not count as a fresh recovery
         std::string cmd = self_q + plug_q + " --work-dir \"" + work + "\""
-            + " --cloud-settle 4 --find-config-key --out \"" + cfg_key_path + "\"";
+            + " --cloud-settle 4 --find-config-key --out \"" + cfg_tmp + "\"";
         std::fprintf(stderr, "[auto-capture] (1/4) recovering config AES key (network_engine.key)...\n");
         ui_status("Recovering config AES key (network_engine.key)…");
-        run_worker_retry(cmd, work, work + "\\w.err", 120000, cfg_key_path, 3, progress_tick);
-        ok_cfg = exists(cfg_key_path);
+        run_worker_retry(cmd, work, work + "\\w.err", 120000, cfg_tmp, 3, progress_tick);
+        ok_cfg = exists(cfg_tmp) && publish_key_file(cfg_tmp, cfg_key_path);
         ui_result("Config AES key (network_engine.key)", ok_cfg, cfg_key_path);
     }
     progress.complete(1);
@@ -687,15 +655,17 @@ int run_auto_capture(int argc, char** argv, const std::string& ed, const Capture
     {
         kill_by_name("fake_broker2.exe"); Sleep(300);
         std::string work = base + "\\logkey"; CreateDirectoryA(work.c_str(), nullptr);
+        std::string log_tmp = work + "\\log_key.txt";
+        DeleteFileA(log_tmp.c_str());   // a leftover must not count as a fresh recovery
         std::string oracle = newest_debug_log();   // optional: enables the sidecar decrypt only
         std::string logarg = oracle.empty() ? std::string(" --find-log-key")
                                             : (" --find-log-key \"" + oracle + "\"");
         std::string cmd = self_q + plug_q + " --work-dir \"" + work + "\""
-            + " --cloud-settle 4" + logarg + " --key-out \"" + log_key_path + "\"";
+            + " --cloud-settle 4" + logarg + " --key-out \"" + log_tmp + "\"";
         std::fprintf(stderr, "[auto-capture] (2/4) recovering debug-log AES key (embedded oracle)...\n");
         ui_status("Recovering debug-log AES key…");
-        run_worker_retry(cmd, work, work + "\\w.err", 120000, log_key_path, 3, progress_tick);
-        ok_log = exists(log_key_path);
+        run_worker_retry(cmd, work, work + "\\w.err", 120000, log_tmp, 3, progress_tick);
+        ok_log = exists(log_tmp) && publish_key_file(log_tmp, log_key_path);
         ui_result("Debug-log AES key", ok_log, log_key_path);
     }
     progress.complete(2);
@@ -753,16 +723,10 @@ int run_auto_capture(int argc, char** argv, const std::string& ed, const Capture
                 progress.tick();
                 if (r.ok) {
                     CreateDirectoryA(appcert_dir.c_str(), nullptr);
-                    auto wf = [](const std::string& p, const std::string& d) {
-                        if (FILE* f = std::fopen(p.c_str(), "wb")) {
-                            if (!d.empty()) std::fwrite(d.data(), 1, d.size(), f);
-                            std::fclose(f);
-                        }
-                    };
-                    wf(appcert_dir + "\\app_cert.pem",    r.cert_pem);
-                    wf(appcert_dir + "\\app_cert_id.txt", r.cert_id);
-                    if (!r.crl.empty()) wf(appcert_dir + "\\app_crl.pem", r.crl);
-                    wf(appcert_dir + "\\app_key.pem",     r.app_key_pem);
+                    write_key_file(appcert_dir + "\\app_cert.pem",    r.cert_pem);
+                    write_key_file(appcert_dir + "\\app_cert_id.txt", r.cert_id);
+                    if (!r.crl.empty()) write_key_file(appcert_dir + "\\app_crl.pem", r.crl);
+                    write_key_file(appcert_dir + "\\app_key.pem",     r.app_key_pem);
                     ok_cert = !r.app_key_pem.empty();
                     std::fprintf(stderr, "[auto-capture] (3/4) app key recovered (cert_id=%s verified=%s)\n",
                                  r.cert_id.c_str(), r.verified ? "yes" : "no");
@@ -795,6 +759,7 @@ int run_auto_capture(int argc, char** argv, const std::string& ed, const Capture
             std::string work = base + "\\pfree_" + std::to_string(i);
             stage_capture_certs(work);
             std::string out = work + "\\live_key.txt";
+            DeleteFileA(out.c_str());   // a leftover must not count as a fresh capture
             std::string cmd = self_q + plug_q
                 + (dev_pf.empty() ? std::string() : (" --dev-id " + dev_pf))
                 + " --cert-dir \"" + cert + "\" --work-dir \"" + work + "\" --out \"" + out + "\""
@@ -805,10 +770,10 @@ int run_auto_capture(int argc, char** argv, const std::string& ed, const Capture
             std::fprintf(stderr, "[auto-capture] (4/4) printer-free exponent-share attempt %d/%d\n", i, max_runs);
             run_worker(cmd, work, work + "\\cap.err", 180000, out, progress_tick);
             if (exists(out)) {
-                CopyFileA(out.c_str(), out_final.c_str(), FALSE);
-                CopyFileA(out.c_str(), (res + "\\slicer_key.txt").c_str(), FALSE);
-                CopyFileA((work + "\\slicer_key.pem").c_str(), (res + "\\slicer_key.pem").c_str(), FALSE);
-                CopyFileA((work + "\\slicer_pubkey.pem").c_str(), (res + "\\slicer_pubkey.pem").c_str(), FALSE);
+                publish_key_file(out, out_final);
+                publish_key_file(out, res + "\\slicer_key.txt");
+                publish_key_file(work + "\\slicer_key.pem", res + "\\slicer_key.pem");
+                publish_key_file(work + "\\slicer_pubkey.pem", res + "\\slicer_pubkey.pem");
                 ok_slicer = true;
                 std::fprintf(stderr, "[auto-capture] *** SLICER KEY CAPTURED (printer-free) -> %s ***\n",
                              out_final.c_str());
@@ -1194,14 +1159,13 @@ int run_from_disk(const char* pem_path, const std::vector<Envelope>& envs, const
 }  // namespace
 
 // External entry point for the GUI front-end (win/host/gui.cpp, a separate TU):
-// run the full 4-artifact auto-capture with UI callbacks. Defined here so it can
+// run the full 4-artifact capture with UI callbacks. Defined here so it can
 // reach run_auto_capture()/exe_dir() (internal linkage) from within this TU.
 int run_capture_with_ui(const CaptureUI* ui) {
     std::string ed = exe_dir();
     char a0[] = "bambu_slicer_key_saver";
-    char a1[] = "--auto-capture";
-    char* argv[] = { a0, a1, nullptr };
-    return run_auto_capture(2, argv, ed, ui);
+    char* argv[] = { a0, nullptr };
+    return run_auto_capture(1, argv, ed, ui);
 }
 
 int main(int argc, char** argv) {
@@ -1285,17 +1249,14 @@ int main(int argc, char** argv) {
         std::printf("%s\n", p.c_str());
         return 0;
     }
-    if (has_flag(argc, argv, "--auto")) return run_auto(argc, argv, ed);
-    if (has_flag(argc, argv, "--auto-capture")) return run_auto_capture(argc, argv, ed, nullptr);
     if (has_flag(argc, argv, "--calibrate-step-us")) return run_calibrate(argc, argv, ed);
     if (has_flag(argc, argv, "--get-app-cert") || has_flag(argc, argv, "--get-app-key")) {
-        // DEFAULT app-key path (no plugin, no memory scan): fetch the Studio app cert
-        // from Bambu's cloud and decode the returned key blob into the app RSA private
+        // App-key path (no plugin, no memory scan): fetch the Studio app cert from
+        // Bambu's cloud and decode the returned key blob into the app RSA private
         // key (bbl::appcert). Runs AFTER the network_engine config key is recovered --
         // by default the config key is read from its standard save location
         // (bbl::appcert::default_config_key_path()); override with --config-key,
-        // --config-key-file, or BBL_CONFIG_KEY. The old memory-scanning extractor
-        // (--extract-appkey / --flip-*) remains the backup.
+        // --config-key-file, or BBL_CONFIG_KEY.
         std::string ck = arg_value(argc, argv, "--config-key", "");
         if (ck.empty()) if (const char* e = std::getenv("BBL_CONFIG_KEY")) ck = e;
         if (ck.empty()) {
@@ -1316,21 +1277,14 @@ int main(int argc, char** argv) {
         auto r = bbl::appcert::recover_from_config(aid, ck, conf, api);
         if (!r.ok) {
             std::fprintf(stderr, "[get-app-cert] FAILED (http=%ld): %s\n", r.http_status, r.error.c_str());
-            std::fprintf(stderr, "[get-app-cert] backup: recover the key by memory-scan with --extract-appkey.\n");
             return 1;
         }
         CreateDirectoryA(od, nullptr);
         const std::string dir(od);
-        auto wf = [](const std::string& path, const std::string& data) {
-            if (FILE* f = std::fopen(path.c_str(), "wb")) {
-                if (!data.empty()) std::fwrite(data.data(), 1, data.size(), f);
-                std::fclose(f);
-            }
-        };
-        wf(dir + "\\app_cert.pem",    r.cert_pem);
-        wf(dir + "\\app_cert_id.txt", r.cert_id);
-        if (!r.crl.empty()) wf(dir + "\\app_crl.pem", r.crl);
-        wf(dir + "\\app_key.pem",     r.app_key_pem);
+        write_key_file(dir + "\\app_cert.pem",    r.cert_pem);
+        write_key_file(dir + "\\app_cert_id.txt", r.cert_id);
+        if (!r.crl.empty()) write_key_file(dir + "\\app_crl.pem", r.crl);
+        write_key_file(dir + "\\app_key.pem",     r.app_key_pem);
         std::fprintf(stderr,
             "[get-app-cert] *** SUCCESS: cert_id=%s, app_key.pem recovered (verified=%s) -> %s ***\n",
             r.cert_id.c_str(), r.verified ? "yes" : "no", od);
@@ -1355,6 +1309,15 @@ int main(int argc, char** argv) {
             if (appdata) keypath = std::string(appdata) + "\\BambuStudio\\slicer_key.pem";
         }
         return run_from_disk(keypath.c_str(), embedded_test_envelopes(), out);
+    }
+
+    // No single-mode flag was given: run the full capture of all four keys (the
+    // same flow the GUI runs). Passing any argument uses the console instead of
+    // the window; `--console` is a convenient no-op for that.
+    if (!has_flag(argc, argv, "--exp-probe") && !has_flag(argc, argv, "--exp-capture") &&
+        !has_flag(argc, argv, "--find-log-key") && !has_flag(argc, argv, "--find-config-key") &&
+        !has_flag(argc, argv, "--find-app-identity")) {
+        return run_auto_capture(argc, argv, ed, nullptr);
     }
 
     // 1. Resolve the plugin DLL (--plugin -> installed %APPDATA% DLL -> fetched cache).

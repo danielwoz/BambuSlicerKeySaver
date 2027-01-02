@@ -1,6 +1,7 @@
 #include "output.h"
 #include <cstdio>
 #include <cstdint>
+#include <ctime>
 #include <string>
 #include <vector>
 #include <fstream>
@@ -105,7 +106,63 @@ bool write_file(const std::string& path, const std::string& data) {
     return true;
 }
 
+bool read_file_bytes(const std::string& path, std::string& out) {
+    out.clear();
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) return false;
+    char b[8192]; size_t n;
+    while ((n = std::fread(b, 1, sizeof b, f)) > 0) out.append(b, n);
+    std::fclose(f);
+    return true;
+}
+
+std::string date_stamp() {
+    std::time_t t = std::time(nullptr);
+    std::tm tmv{};
+#if defined(_WIN32)
+    localtime_s(&tmv, &t);
+#else
+    localtime_r(&t, &tmv);
+#endif
+    char b[16];
+    std::snprintf(b, sizeof b, "%04d%02d%02d",
+                  tmv.tm_year + 1900, tmv.tm_mon + 1, tmv.tm_mday);
+    return b;
+}
+
+// Pick "<stem>.<YYYYMMDD><ext>" (or "-2", "-3"... when that is already taken by
+// a different key) for keeping the previous contents of `path`.
+std::string dated_backup_path(const std::string& path, const std::string& old_bytes) {
+    size_t slash = path.find_last_of("/\\");
+    size_t dot = path.find_last_of('.');
+    std::string stem = path, ext;
+    if (dot != std::string::npos && (slash == std::string::npos || dot > slash)) {
+        stem = path.substr(0, dot);
+        ext = path.substr(dot);
+    }
+    const std::string date = date_stamp();
+    for (int n = 1; n < 1000; ++n) {
+        std::string cand = stem + "." + date
+                         + (n == 1 ? std::string() : "-" + std::to_string(n)) + ext;
+        std::string have;
+        if (!read_file_bytes(cand, have) || have == old_bytes) return cand;
+    }
+    return stem + "." + date + ext;
+}
+
 }  // namespace
+
+bool write_key_output(const std::string& path, const std::string& data) {
+    std::string old_bytes;
+    if (read_file_bytes(path, old_bytes) && old_bytes != data) {
+        const std::string bak = dated_backup_path(path, old_bytes);
+        if (write_file(bak, old_bytes))
+            LOG_I("previous key backed up: %s", bak.c_str());
+        else
+            LOG_W("could not back up previous key %s", path.c_str());
+    }
+    return write_file(path, data);
+}
 
 bool write_pem_output(const std::string& path,
                       const DRecon& R, const bn::BigInt& N) {
@@ -119,7 +176,7 @@ bool write_pem_output(const std::string& path,
     app(der_int(N)); app(der_int(e)); app(der_int(R.d));
     app(der_int(R.p)); app(der_int(R.q));
     app(der_int(R.dp)); app(der_int(R.dq)); app(der_int(qinv));
-    if (!write_file(path, pem_wrap("RSA PRIVATE KEY", der_seq(body)))) {
+    if (!write_key_output(path, pem_wrap("RSA PRIVATE KEY", der_seq(body)))) {
         LOG_E("write %s failed", path.c_str());
         return false;
     }
@@ -144,7 +201,7 @@ bool write_pem_output(const std::string& path,
     auto slash = path.find_last_of("/\\");
     std::string dir = (slash == std::string::npos) ? "." : path.substr(0, slash);
     std::string pub = dir + "/slicer_pubkey.pem";
-    if (write_file(pub, pem_wrap("PUBLIC KEY", der_seq(spki))))
+    if (write_key_output(pub, pem_wrap("PUBLIC KEY", der_seq(spki))))
         LOG_I("slicer_pubkey.pem written: %s", pub.c_str());
     else
         LOG_W("could not write slicer_pubkey.pem");

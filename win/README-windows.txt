@@ -44,10 +44,13 @@ COMMAND LINE (optional)
 
 Running with any argument uses the console instead of the window:
 
-    bambu_slicer_key_saver.exe --auto-capture   all four keys
-    bambu_slicer_key_saver.exe --auto           slicer RSA key only
+    bambu_slicer_key_saver.exe --console         all four keys (console)
     bambu_slicer_key_saver.exe --find-config-key config AES key only
     bambu_slicer_key_saver.exe --find-log-key    debug-log AES key only
+
+If a key file already exists in the save location and the newly recovered key
+differs from it, the old file is kept alongside as a dated backup, for example
+slicer_key.20270102.pem, before the new key replaces it.
 
 
 NOTES

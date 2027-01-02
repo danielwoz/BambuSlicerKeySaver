@@ -590,13 +590,9 @@ int main(int argc, char** argv) {
         kp = (sl == std::string::npos ? std::string(".") : kp.substr(0, sl))
              + "/network_engine.key";
         ensure_parent_dir(args.out_path);
-        int kfd = open(kp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
-        if (kfd >= 0) {
-            (void)!write(kfd, cap.conf_key.data(), cap.conf_key.size());
-            close(kfd);
+        if (write_key_output(kp, std::string(cap.conf_key.begin(), cap.conf_key.end())))
             LOG_I("network-engine conf key (%zu-bit) written: %s",
                   cap.conf_key.size() * 8, kp.c_str());
-        }
     } else {
         LOG_W("network-engine conf key not recovered from plugin memory");
     }
@@ -608,13 +604,9 @@ int main(int argc, char** argv) {
         lk = (sl == std::string::npos ? std::string(".") : lk.substr(0, sl))
              + "/debug_log.key";
         ensure_parent_dir(args.out_path);
-        int lkfd = open(lk.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
-        if (lkfd >= 0) {
-            (void)!write(lkfd, cap.log_key.data(), cap.log_key.size());
-            close(lkfd);
+        if (write_key_output(lk, std::string(cap.log_key.begin(), cap.log_key.end())))
             LOG_I("debug-log key (%zu-bit) written: %s",
                   cap.log_key.size() * 8, lk.c_str());
-        }
     } else {
         LOG_W("debug-log key not recovered from plugin memory");
     }

@@ -65,16 +65,21 @@ downloaded; it is embedded in the executable (overridden by an external
 `resources\cert\printer_leaf.cer` if present):
 
 ```sh
-win/build/bambu_slicer_key_saver.exe
-win/build/bambu_slicer_key_saver.exe --auto-capture
+win/build/bambu_slicer_key_saver.exe            # GUI: recovers all four keys
+win/build/bambu_slicer_key_saver.exe --console  # same, in the console
 ```
 
 While it runs, the GUI shows an estimated percentage progress bar, active
 elapsed time, and a normal-range ceiling (the stage budgets assume slower PCs
 can take twice the reference timings, about four minutes total). The bar
 advances while each key is worked on and jumps to the stage ceiling when that
-key is extracted. The console `--auto-capture` mode also prints periodic
+key is extracted. The console mode also prints periodic
 `[auto-capture] progress ...` lines.
+
+Every key is written into the save location (`autocap\out` beside the program).
+If a file for that key already exists there and the newly recovered key differs
+from it, the old file is kept as a dated backup — `<name>.<YYYYMMDD><ext>`
+(`-2`, `-3`... on same-day collisions) — before the new one replaces it.
 
 The printer-free slicer RSA capture (`--exp-capture`) runs the plugin's signing
 workers in-process, reconstructs the ten exponent shares, factors the modulus,
@@ -97,8 +102,8 @@ Other modes:
 |---|---|
 | `bambu_slicer_key_saver.exe --from-disk` | Re-read and re-validate a **previously extracted** key cached at `%APPDATA%\BambuStudio\slicer_key.pem`. This reuses a prior capture's result — it is not a fresh extraction, and the file is not provisioned by BambuStudio. |
 | `bambu_slicer_key_saver.exe --capture-selftest` | Offline reconstruction self-test (no plugin). |
-| `bambu_slicer_key_saver.exe --fetch-plugin --plugin-version <v>` | Explicitly download a plugin build into the local cache (auto-capture downloads the supported build automatically). |
-| `bambu_slicer_key_saver.exe --auto` | Slicer RSA key only (printer-free exponent-share capture in retry loop; same mechanism as the `--auto-capture` slicer stage). |
+| `bambu_slicer_key_saver.exe --console` | Run the full four-key capture in the console instead of the GUI window. |
+| `bambu_slicer_key_saver.exe --fetch-plugin --plugin-version <v>` | Explicitly download a plugin build into the local cache (the full capture downloads the supported build automatically). |
 | `bambu_slicer_key_saver.exe --exp-capture ...` | Printer-free in-process exponent-share capture (see above). |
 | `bambu_slicer_key_saver.exe --calibrate-step-us` | Find the stepper sampling window (`BBL_HOOK_STEP_US`) that reliably reconstructs all ten shares on this machine. Runs a fresh `--exp-capture` trial per candidate window and reports `ok/total` per value plus a recommendation. Tune with `--step-us-list <csv>`, `--cal-rounds <n>`, `--exp-secs <n>`. On a fast CPU the default 20 µs window can span more than the reconstructor's `max_k`, dropping a chain; set the recommended value via `set BBL_HOOK_STEP_US=<n>` before capturing. |
 | `bambu_slicer_key_saver.exe --app-cert-file <pem>` | Supply a public app certificate PEM for `--exp-capture` when the plugin profile does not publish one. |

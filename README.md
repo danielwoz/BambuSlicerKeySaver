@@ -38,8 +38,11 @@ endpoint (`slicer/plugins/cloud=02.09.02.00`) when absent.
 
 By default the key is written to the operating system's BambuStudio user config
 directory as `slicer_key.pem` — a PKCS#1 RSA private key — alongside
-`slicer_pubkey.pem` (on Linux, `$XDG_CONFIG_HOME/BambuStudio` or
-`~/.config/BambuStudio`). Override the destination with `--out PATH`.
+`slicer_pubkey.pem` and the recovered `network_engine.key` / `debug_log.key`
+(on Linux, `$XDG_CONFIG_HOME/BambuStudio` or `~/.config/BambuStudio`).
+Override the destination with `--out PATH`. If a file for a key already exists
+there and the newly recovered key differs from it, the old file is kept as a
+dated backup (`<name>.<YYYYMMDD><ext>`) before the new key replaces it.
 
 ## Layout
 
