@@ -1,5 +1,5 @@
 #pragma once
-// Estimated progress for the four-artifact auto-capture flow.
+// Estimated progress for the auto-capture flow.
 //
 // Each stage has a nominal reference duration and a normal-range budget set to
 // twice that reference duration (slower end-user PCs). While a stage runs the
@@ -7,6 +7,9 @@
 // stage clock; when the stage finishes it snaps to the stage ceiling. This gives
 // useful motion during long work while never claiming a key is done before it
 // is extracted.
+//
+// The cloud app certificate stage is optional: when it is skipped its budget is
+// left out of the totals so the bar still maps the remaining work to 0..100.
 
 #include "capture_ui.h"
 
@@ -25,6 +28,7 @@ struct StageBudget {
 };
 
 inline constexpr int kStageCount = 5;
+inline constexpr int kStageAppCert = 3;
 inline constexpr std::array<StageBudget, kStageCount> kStages{{
     {"Checking BambuStudio setup\u2026", 15, 30},
     {"Recovering config AES key (network_engine.key)\u2026", 15, 30},
@@ -46,40 +50,17 @@ inline constexpr int kNormalTotalSec = [] {
 static_assert(kMeasuredTotalSec == 120, "reference stage table changed unexpectedly");
 static_assert(kNormalTotalSec == 240, "normal-range stage table changed unexpectedly");
 
-inline double stage_start_percent(int stage) {
-    if (stage <= 0) return 0.0;
-    int prefix = 0;
-    for (int i = 0; i < stage && i < kStageCount; ++i) prefix += kStages[i].normal_sec;
-    return 100.0 * (double)prefix / (double)kNormalTotalSec;
-}
-
-inline double stage_span_percent(int stage) {
-    if (stage < 0 || stage >= kStageCount) return 0.0;
-    return 100.0 * (double)kStages[stage].normal_sec / (double)kNormalTotalSec;
-}
-
-// Percentage for a stage given its elapsed active time. A finished stage snaps
-// to its ceiling; an unfinished stage caps at 95% of its span so the bar never
-// reaches the next stage ceiling before that key's result arrives.
-inline int percent_for(int stage, double stage_elapsed_sec, bool finished_stage) {
-    if (stage < 0 || stage >= kStageCount) return 0;
-    double start = stage_start_percent(stage);
-    double span = stage_span_percent(stage);
-    double frac = finished_stage ? 1.0 : 0.95;
-    if (!finished_stage) {
-        double norm = (double)kStages[stage].normal_sec;
-        frac = norm > 0.0 ? std::clamp(stage_elapsed_sec / norm, 0.0, 0.95) : 0.0;
-    }
-    int pct = (int)std::llround(start + span * frac);
-    return std::clamp(pct, 0, 100);
-}
-
 class ProgressTracker {
 public:
     using Clock = std::chrono::steady_clock;
 
-    ProgressTracker(const CaptureUI* ui, bool console_progress, FILE* out = stderr)
-        : ui_(ui), console_(console_progress), out_(out), start_(Clock::now()) {}
+    ProgressTracker(const CaptureUI* ui, bool console_progress, bool include_app_cert = true,
+                    FILE* out = stderr)
+        : ui_(ui), console_(console_progress), out_(out), start_(Clock::now()) {
+        enabled_[kStageAppCert] = include_app_cert;
+        for (int i = 0; i < kStageCount; ++i)
+            if (enabled_[i]) normal_total_sec_ += kStages[i].normal_sec;
+    }
 
     ProgressTracker(const ProgressTracker&) = delete;
     ProgressTracker& operator=(const ProgressTracker&) = delete;
@@ -88,7 +69,7 @@ public:
 
     void begin(int stage) {
         if (finished_) return;
-        if (stage < 0 || stage >= kStageCount) return;
+        if (stage < 0 || stage >= kStageCount || !enabled_[stage]) return;
         stage_ = stage;
         stage_start_ = Clock::now();
         stage_done_ = false;
@@ -98,7 +79,7 @@ public:
 
     void complete(int stage) {
         if (finished_) return;
-        if (stage < 0 || stage >= kStageCount) return;
+        if (stage < 0 || stage >= kStageCount || !enabled_[stage]) return;
         int end = percent_for(stage, 0.0, true);
         last_percent_ = std::max(last_percent_, end);
         if (stage_ == stage) stage_done_ = true;
@@ -140,14 +121,43 @@ public:
 
     int percent() const { return current_percent(); }
     int elapsed_sec() const { return elapsed_active_sec(); }
-    int normal_sec() const { return kNormalTotalSec; }
-    bool over_normal() const { return elapsed_active_sec() > kNormalTotalSec; }
+    int normal_sec() const { return normal_total_sec_; }
+    bool over_normal() const { return elapsed_active_sec() > normal_total_sec_; }
 
     static const char* stage_label(int stage) {
         return (stage >= 0 && stage < kStageCount) ? kStages[stage].label : "";
     }
 
 private:
+    double stage_start_percent(int stage) const {
+        if (stage <= 0) return 0.0;
+        int prefix = 0;
+        for (int i = 0; i < stage && i < kStageCount; ++i)
+            if (enabled_[i]) prefix += kStages[i].normal_sec;
+        return 100.0 * (double)prefix / (double)normal_total_sec_;
+    }
+
+    double stage_span_percent(int stage) const {
+        if (stage < 0 || stage >= kStageCount || !enabled_[stage]) return 0.0;
+        return 100.0 * (double)kStages[stage].normal_sec / (double)normal_total_sec_;
+    }
+
+    // Percentage for a stage given its elapsed active time. A finished stage
+    // snaps to its ceiling; an unfinished stage caps at 95% of its span so the
+    // bar never reaches the next stage ceiling before that key's result arrives.
+    int percent_for(int stage, double stage_elapsed_sec, bool finished_stage) const {
+        if (stage < 0 || stage >= kStageCount || !enabled_[stage]) return last_percent_;
+        double start = stage_start_percent(stage);
+        double span = stage_span_percent(stage);
+        double frac = finished_stage ? 1.0 : 0.95;
+        if (!finished_stage) {
+            double norm = (double)kStages[stage].normal_sec;
+            frac = norm > 0.0 ? std::clamp(stage_elapsed_sec / norm, 0.0, 0.95) : 0.0;
+        }
+        int pct = (int)std::llround(start + span * frac);
+        return std::clamp(pct, 0, 100);
+    }
+
     double stage_elapsed_sec() const {
         if (stage_ < 0) return 0.0;
         Clock::time_point now = paused_ ? paused_at_ : Clock::now();
@@ -179,12 +189,12 @@ private:
     void emit(bool force) {
         int pct = current_percent();
         int elapsed = elapsed_active_sec();
-        bool over = elapsed > kNormalTotalSec;
+        bool over = elapsed > normal_total_sec_;
         const char* label = (stage_ >= 0 && stage_ < kStageCount) ? kStages[stage_].label : "";
 
         if (ui_ && ui_->on_progress &&
             (force || pct != ui_last_pct_ || elapsed != ui_last_elapsed_ || over != ui_last_over_)) {
-            ui_->on_progress(ui_->ctx, pct, elapsed, kNormalTotalSec, over);
+            ui_->on_progress(ui_->ctx, pct, elapsed, normal_total_sec_, over);
             ui_last_pct_ = pct;
             ui_last_elapsed_ = elapsed;
             ui_last_over_ = over;
@@ -194,7 +204,7 @@ private:
             (force || elapsed - con_last_sec_ >= 5 || pct != con_last_pct_)) {
             char el[16], nm[16];
             format_clock(el, sizeof el, elapsed);
-            format_clock(nm, sizeof nm, kNormalTotalSec);
+            format_clock(nm, sizeof nm, normal_total_sec_);
             std::fprintf(out_,
                 "[auto-capture] progress %d%% (elapsed %s, normal up to %s, %s) \u2014 %s\n",
                 pct, el, nm, over ? "longer than usual" : "within normal range", label);
@@ -211,6 +221,8 @@ private:
     Clock::time_point stage_start_{};
     Clock::time_point paused_at_{};
     std::chrono::steady_clock::duration paused_total_{};
+    std::array<bool, kStageCount> enabled_ = {true, true, true, true, true};
+    int normal_total_sec_ = 0;
     bool paused_ = false;
     bool finished_ = false;
     bool stage_done_ = false;

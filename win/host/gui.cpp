@@ -194,7 +194,7 @@ LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         SendMessageW(g_bar, PBM_SETSTATE, PBST_NORMAL, 0);
         SendMessageW(g_bar, PBM_SETPOS, 100, 0);
         wchar_t buf[96];
-        wsprintfW(buf, L"Done \u2014 %d of 4 keys extracted.", n);
+        wsprintfW(buf, L"Done \u2014 %d of 3 keys extracted.", n);
         SetWindowTextW(g_status, buf);
         std::wstring detail = L"100% complete";
         if (g_last_elapsed > 0) detail += L"  \u00B7  finished in " + clock_text(g_last_elapsed);

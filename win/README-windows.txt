@@ -7,7 +7,10 @@ the keys that identify your slicer to Bambu's services:
   * Slicer RSA key          (slicer_key.txt / slicer_key.pem)
   * Config AES key           (network_engine.key / config_key.txt)
   * Debug-log AES key        (debug_log.key / log_key.txt)
-  * Cloud app key            (appcert_out\app_key.pem, with app_cert.pem)
+
+Optionally (--app-cert) the legacy cloud application certificate and key
+(appcert_out\app_key.pem, with app_cert.pem and app_crl.pem). The current
+plugin signs with the slicer key, so this is not collected by default.
 
 
 HOW TO USE
@@ -35,7 +38,7 @@ HOW TO USE
 
        [check]  Config AES key (network_engine.key)  ->  <path>
 
-   When it finishes it shows how many of the four keys were extracted. The
+   When it finishes it shows how many of the three keys were extracted. The
    files are written next to the program (in an "autocap\out" folder).
 
 
@@ -44,7 +47,9 @@ COMMAND LINE (optional)
 
 Running with any argument uses the console instead of the window:
 
-    bambu_slicer_key_saver.exe --console         all four keys (console)
+    bambu_slicer_key_saver.exe --console         all three keys (console)
+    bambu_slicer_key_saver.exe --console --app-cert
+                                                also fetch the legacy cloud app key
     bambu_slicer_key_saver.exe --find-config-key config AES key only
     bambu_slicer_key_saver.exe --find-log-key    debug-log AES key only
 

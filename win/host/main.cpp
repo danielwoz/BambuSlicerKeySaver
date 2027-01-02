@@ -526,20 +526,24 @@ static bool write_key_file(const std::string& dst, const std::string& data) {
 }
 
 // Full capture (the default action, both in the GUI and on the console). Uses
-// the login BambuStudio already stores and produces all four artifacts with no
-// manual configuration and no printer: the config + debug-log AES keys (blind,
-// from the running plugin), the cloud app cert (via get_app_cert), and the
-// slicer RSA key (printer-free exponent-share capture).
+// what BambuStudio already stores and produces the three artifacts that are in
+// use, with no manual configuration and no printer: the config + debug-log AES
+// keys (blind, from the running plugin) and the slicer RSA key (printer-free
+// exponent-share capture). The legacy cloud app certificate is only fetched
+// when --app-cert is given (see stage 3).
 int run_auto_capture(int argc, char** argv, const std::string& ed, const CaptureUI* ui) {
     // Optional UI hooks (GUI); no-ops when ui is null (console).
     auto ui_status = [&](const char* t) { if (ui && ui->on_status) ui->on_status(ui->ctx, t); };
     auto ui_result = [&](const char* k, bool ok, const std::string& p) {
         if (ui && ui->on_result) ui->on_result(ui->ctx, k, ok, ok ? p.c_str() : "");
     };
+    // --app-cert also fetches the legacy cloud application certificate/key.
+    const bool want_app_cert = has_flag(argc, argv, "--app-cert");
+    const int total_artifacts = want_app_cert ? 4 : 3;
     // Stage-weighted percentage estimate; in console mode it also prints a
     // periodic progress line to stderr. Tick from the worker's poll loops so
     // progress stays live while plugin/host children are running.
-    bbl_progress::ProgressTracker progress(ui, ui == nullptr);
+    bbl_progress::ProgressTracker progress(ui, ui == nullptr, want_app_cert);
     auto progress_tick = [&]() { progress.tick(); };
     progress.begin(0);
     ui_status("Preparing supported network plugin…");
@@ -639,7 +643,8 @@ int run_auto_capture(int argc, char** argv, const std::string& ed, const Capture
         DeleteFileA(cfg_tmp.c_str());   // a leftover must not count as a fresh recovery
         std::string cmd = self_q + plug_q + " --work-dir \"" + work + "\""
             + " --cloud-settle 4 --find-config-key --out \"" + cfg_tmp + "\"";
-        std::fprintf(stderr, "[auto-capture] (1/4) recovering config AES key (network_engine.key)...\n");
+        std::fprintf(stderr, "[auto-capture] (1/%d) recovering config AES key (network_engine.key)...\n",
+                     total_artifacts);
         ui_status("Recovering config AES key (network_engine.key)…");
         run_worker_retry(cmd, work, work + "\\w.err", 120000, cfg_tmp, 3, progress_tick);
         ok_cfg = exists(cfg_tmp) && publish_key_file(cfg_tmp, cfg_key_path);
@@ -662,7 +667,8 @@ int run_auto_capture(int argc, char** argv, const std::string& ed, const Capture
                                             : (" --find-log-key \"" + oracle + "\"");
         std::string cmd = self_q + plug_q + " --work-dir \"" + work + "\""
             + " --cloud-settle 4" + logarg + " --key-out \"" + log_tmp + "\"";
-        std::fprintf(stderr, "[auto-capture] (2/4) recovering debug-log AES key (embedded oracle)...\n");
+        std::fprintf(stderr, "[auto-capture] (2/%d) recovering debug-log AES key (embedded oracle)...\n",
+                     total_artifacts);
         ui_status("Recovering debug-log AES key…");
         run_worker_retry(cmd, work, work + "\\w.err", 120000, log_tmp, 3, progress_tick);
         ok_log = exists(log_tmp) && publish_key_file(log_tmp, log_key_path);
@@ -670,11 +676,14 @@ int run_auto_capture(int argc, char** argv, const std::string& ed, const Capture
     }
     progress.complete(2);
 
-    // (3) cloud app cert via get_app_cert: recover this account's app_identity
-    // from the plugin heap (printer-free), then fetch the cert with the token
-    // decrypted from the conf. BBL_APP_IDENTITY overrides the heap scan.
-    progress.begin(3);
-    {
+    // (3) legacy cloud app cert via get_app_cert (opt-in: --app-cert). Recovers
+    // this account's app_identity from the plugin heap (printer-free), then
+    // fetches the cert with the token decrypted from the conf. BBL_APP_IDENTITY
+    // overrides the heap scan. Not part of the default capture: the current
+    // plugin signs with the embedded slicer key recovered in stage 4, not with
+    // the legacy app key this fetches.
+    if (want_app_cert) {
+        progress.begin(3);
         ui_status("Fetching cloud app certificate…");
         std::string aid;
         if (const char* e = std::getenv("BBL_APP_IDENTITY")) if (e[0]) aid = e;
@@ -737,8 +746,8 @@ int run_auto_capture(int argc, char** argv, const std::string& ed, const Capture
             }
         }
         ui_result("Cloud app key (app_key.pem)", ok_cert, appcert_dir + "\\app_key.pem");
+        progress.complete(3);
     }
-    progress.complete(3);
 
     // (4) slicer RSA key: the per-installation signing key. Printer-free
     // exponent-share capture driven through the in-process fake printer -- it
@@ -753,7 +762,8 @@ int run_auto_capture(int argc, char** argv, const std::string& ed, const Capture
     // a CPU-speed probe, so this is reliable on fast and slow machines alike.
     {
         std::string dev_pf = bbl_config::detect_last_machine();
-        std::fprintf(stderr, "[auto-capture] (4/4) printer-free exponent-share capture (primary)\n");
+        std::fprintf(stderr, "[auto-capture] (%d/%d) printer-free exponent-share capture (primary)\n",
+                     want_app_cert ? 4 : 3, total_artifacts);
         for (int i = 1; i <= max_runs && !ok_slicer && unsupported_ver.empty(); ++i) {
             kill_by_name("fake_broker2.exe"); Sleep(300);
             std::string work = base + "\\pfree_" + std::to_string(i);
@@ -767,7 +777,8 @@ int run_auto_capture(int argc, char** argv, const std::string& ed, const Capture
             { char sb[128]; std::snprintf(sb, sizeof sb,
                 "Capturing slicer RSA key (attempt %d/%d)…", i, max_runs);
               ui_status(sb); }
-            std::fprintf(stderr, "[auto-capture] (4/4) printer-free exponent-share attempt %d/%d\n", i, max_runs);
+            std::fprintf(stderr, "[auto-capture] (%d/%d) printer-free exponent-share attempt %d/%d\n",
+                         want_app_cert ? 4 : 3, total_artifacts, i, max_runs);
             run_worker(cmd, work, work + "\\cap.err", 180000, out, progress_tick);
             if (exists(out)) {
                 publish_key_file(out, out_final);
@@ -800,18 +811,19 @@ int run_auto_capture(int argc, char** argv, const std::string& ed, const Capture
         "\n[auto-capture] ===== SUMMARY (outputs in %s) =====\n"
         "  slicer RSA key    : %s\n"
         "  config AES key    : %s\n"
-        "  debug-log AES key : %s\n"
-        "  cloud app key     : %s\n",
+        "  debug-log AES key : %s\n",
         res.c_str(),
         ok_slicer ? "OK (slicer_key.txt)"           : "MISSING",
         ok_cfg    ? "OK (config_key.txt)"           : "MISSING",
-        ok_log    ? "OK (log_key.txt)"              : "MISSING",
-        ok_cert   ? "OK (appcert_out\\app_key.pem)"  : "MISSING");
-    int have = (int)ok_slicer + (int)ok_cfg + (int)ok_log + (int)ok_cert;
-    std::fprintf(stderr, "[auto-capture] %d/4 artifacts produced\n", have);
+        ok_log    ? "OK (log_key.txt)"              : "MISSING");
+    if (want_app_cert)
+        std::fprintf(stderr, "  cloud app key     : %s\n",
+                     ok_cert ? "OK (appcert_out\\app_key.pem)" : "MISSING");
+    int have = (int)ok_slicer + (int)ok_cfg + (int)ok_log + (want_app_cert ? (int)ok_cert : 0);
+    std::fprintf(stderr, "[auto-capture] %d/%d artifacts produced\n", have, total_artifacts);
     progress.finish();
     if (ui && ui->on_done) ui->on_done(ui->ctx, have);
-    return (have == 4) ? 0 : 1;
+    return (have == total_artifacts) ? 0 : 1;
 }
 
 // --calibrate-step-us: find the stepper per-sample window (BBL_HOOK_STEP_US)
@@ -1311,8 +1323,9 @@ int main(int argc, char** argv) {
         return run_from_disk(keypath.c_str(), embedded_test_envelopes(), out);
     }
 
-    // No single-mode flag was given: run the full capture of all four keys (the
-    // same flow the GUI runs). Passing any argument uses the console instead of
+    // No single-mode flag was given: run the full capture (config, debug-log and
+    // slicer keys, plus the legacy cloud app cert when --app-cert is passed) — the
+    // same flow the GUI runs. Passing any argument uses the console instead of
     // the window; `--console` is a convenient no-op for that.
     if (!has_flag(argc, argv, "--exp-probe") && !has_flag(argc, argv, "--exp-capture") &&
         !has_flag(argc, argv, "--find-log-key") && !has_flag(argc, argv, "--find-config-key") &&

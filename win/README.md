@@ -65,13 +65,19 @@ downloaded; it is embedded in the executable (overridden by an external
 `resources\cert\printer_leaf.cer` if present):
 
 ```sh
-win/build/bambu_slicer_key_saver.exe            # GUI: recovers all four keys
+win/build/bambu_slicer_key_saver.exe            # GUI: slicer, config and debug-log keys
 win/build/bambu_slicer_key_saver.exe --console  # same, in the console
 ```
 
+The default capture recovers the three keys the current plugin actually uses:
+the slicer RSA key, the config AES key and the debug-log AES key. The legacy
+cloud application certificate (from `get_app_cert`) is not collected unless
+`--app-cert` is passed.
+
 While it runs, the GUI shows an estimated percentage progress bar, active
 elapsed time, and a normal-range ceiling (the stage budgets assume slower PCs
-can take twice the reference timings, about four minutes total). The bar
+can take twice the reference timings, about three and a half minutes total for
+the three keys). The bar
 advances while each key is worked on and jumps to the stage ceiling when that
 key is extracted. The console mode also prints periodic
 `[auto-capture] progress ...` lines.
@@ -102,7 +108,8 @@ Other modes:
 |---|---|
 | `bambu_slicer_key_saver.exe --from-disk` | Re-read and re-validate a **previously extracted** key cached at `%APPDATA%\BambuStudio\slicer_key.pem`. This reuses a prior capture's result — it is not a fresh extraction, and the file is not provisioned by BambuStudio. |
 | `bambu_slicer_key_saver.exe --capture-selftest` | Offline reconstruction self-test (no plugin). |
-| `bambu_slicer_key_saver.exe --console` | Run the full four-key capture in the console instead of the GUI window. |
+| `bambu_slicer_key_saver.exe --console` | Run the full capture (three keys) in the console instead of the GUI window. |
+| `bambu_slicer_key_saver.exe --console --app-cert` | Also fetch the legacy cloud application certificate + key (`appcert_out\app_key.pem`, `app_cert.pem`, `app_crl.pem`) via `get_app_cert`. Needs a signed-in profile and the account's app identity (found by a plugin memory scan, or set `BBL_APP_IDENTITY`). The current plugin signs with the slicer key, not this legacy app key. |
 | `bambu_slicer_key_saver.exe --fetch-plugin --plugin-version <v>` | Explicitly download a plugin build into the local cache (the full capture downloads the supported build automatically). |
 | `bambu_slicer_key_saver.exe --exp-capture ...` | Printer-free in-process exponent-share capture (see above). |
 | `bambu_slicer_key_saver.exe --calibrate-step-us` | Find the stepper sampling window (`BBL_HOOK_STEP_US`) that reliably reconstructs all ten shares on this machine. Runs a fresh `--exp-capture` trial per candidate window and reports `ok/total` per value plus a recommendation. Tune with `--step-us-list <csv>`, `--cal-rounds <n>`, `--exp-secs <n>`. On a fast CPU the default 20 µs window can span more than the reconstructor's `max_k`, dropping a chain; set the recommended value via `set BBL_HOOK_STEP_US=<n>` before capturing. |
