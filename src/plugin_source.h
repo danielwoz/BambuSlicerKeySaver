@@ -13,6 +13,12 @@ namespace plugin_source {
 // Plugin version the tool targets (cache subdir + version-locked extraction).
 inline constexpr const char kVersion[] = "02.09.02.50";
 
+// Legacy Windows plugin build whose runtime materializes the cloud app identity
+// in memory. Used only for the app-identity scan that feeds the optional
+// cloud app certificate fetch (--app-cert); the current build does not build a
+// get_app_cert request and never holds that string.
+inline constexpr const char kLegacyIdentityVersion[] = "02.08.02.60";
+
 // Bambu IoT slicer-resource manifest endpoint. The response is JSON listing
 // resources (studio installer + plugin) whose "url" fields point at ZIPs. The
 // X-BBL-OS-Type request header selects the per-OS build (linux / windows). The

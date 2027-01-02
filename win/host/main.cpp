@@ -703,7 +703,22 @@ int run_auto_capture(int argc, char** argv, const std::string& ed, const Capture
             if (aid.empty()) {
                 kill_by_name("fake_broker2.exe"); Sleep(300);
                 std::string work = base + "\\appid"; CreateDirectoryA(work.c_str(), nullptr);
-                std::string cmd = self_q + plug_q + " --work-dir \"" + work + "\""
+                // The app identity is materialized in plugin memory only by the
+                // legacy 02.08 plugin build; the current build never builds a
+                // get_app_cert request. Resolve (download once) the legacy build
+                // for the identity scan.
+                std::string aid_plugin = bbl::cached_plugin_path(plugin_source::kLegacyIdentityVersion);
+                if (aid_plugin.empty()) {
+                    std::fprintf(stderr, "[auto-capture] (3/4) downloading legacy plugin %s for the identity scan...\n",
+                                 plugin_source::kLegacyIdentityVersion);
+                    aid_plugin = bbl::download_plugin_win(plugin_source::kLegacyIdentityVersion,
+                        [&](std::uint64_t, std::uint64_t) { progress_tick(); });
+                }
+                if (aid_plugin.empty()) {
+                    std::fprintf(stderr, "[auto-capture] (3/4) legacy plugin unavailable; scanning with the current plugin\n");
+                    aid_plugin = plugin;
+                }
+                std::string cmd = self_q + " --plugin \"" + aid_plugin + "\" --work-dir \"" + work + "\""
                     + " --cloud-settle 6 --find-app-identity --out \"" + aid_path + "\"";
                 std::fprintf(stderr, "[auto-capture] (3/4) recovering app_identity from plugin...\n");
                 // The identity only exists once the plugin has built a get_app_cert
@@ -1334,7 +1349,17 @@ int main(int argc, char** argv) {
     }
 
     // 1. Resolve the plugin DLL (--plugin -> installed %APPDATA% DLL -> fetched cache).
-    std::string plugin = resolve_plugin_path(argc, argv, true);
+    std::string plugin;
+    if (has_flag(argc, argv, "--find-app-identity") && !has_flag(argc, argv, "--plugin")) {
+        // The app identity is materialized in plugin memory only by the legacy
+        // 02.08 plugin build; resolve it for the standalone scan as well.
+        plugin = bbl::cached_plugin_path(plugin_source::kLegacyIdentityVersion);
+        if (plugin.empty())
+            plugin = bbl::download_plugin_win(plugin_source::kLegacyIdentityVersion);
+        if (plugin.empty()) plugin = resolve_plugin_path(argc, argv, true);
+    } else {
+        plugin = resolve_plugin_path(argc, argv, true);
+    }
     if (plugin.empty() || !exists(plugin)) {
         std::fprintf(stderr, "[host] could not obtain supported plugin %s; check network access or pass --plugin <path>.\n",
                      plugin_source::kVersion);

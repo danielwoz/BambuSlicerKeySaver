@@ -10,7 +10,9 @@ the keys that identify your slicer to Bambu's services:
 
 Optionally (--app-cert) the legacy cloud application certificate and key
 (appcert_out\app_key.pem, with app_cert.pem and app_crl.pem). The current
-plugin signs with the slicer key, so this is not collected by default.
+plugin signs with the slicer key, so this is not collected by default. Its
+app identity is recovered automatically by scanning the legacy 02.08 plugin
+(downloaded once on first use); set BBL_APP_IDENTITY to skip that scan.
 
 
 HOW TO USE
